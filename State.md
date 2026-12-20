@@ -8,9 +8,9 @@ commit.
 
 | | |
 |---|---|
-| version | `0.4.3` (`OP_VERSION` at the top of `start`) |
+| version | `0.4.4` (`OP_VERSION` at the top of `start`) |
 | repo | https://github.com/Hailer367/OP, branch `main`, public |
-| size | one bash file, ~914 lines / ~40 KB, plus docs |
+| size | one bash file, ~970 lines / ~40 KB, plus docs |
 | runtime | bash 4.3+, `curl`, `opencode`. No daemon, no build, no package of its own |
 | platform | Linux only |
 | state | `~/.local/state/op` (`op.log`, `oc.pid`, `limit.flag`, `rotations`, `ask.last`, `auth.json`) |
@@ -50,7 +50,8 @@ stated in the README. Do not promise otherwise.
 5. **Limit branch** (watcher wrote `limit.flag` with `rotate` or `ask`):
    - `ask` + `ASK=1` asks the user; `ask` otherwise throttled by `ASK_COOLDOWN`
    - `rot_gate` (max `ROTATE_GATE_MAX` rotations per `ROTATE_GATE_WINDOW`)
-   - `hunt` (up to `ROTATE_TRIES` attempts, each verified)
+   - `hunt` (up to `ROTATE_TRIES` fresh egress blocks, each verified; repeated
+     blocks are skipped without probing)
    - `resume_args`: reopen the TUI with
      `--standalone --continue [--auto] --prompt <msg>`. The prompt is the resume;
      there is no separate `opencode run` blocking while the TUI is closed.
@@ -63,12 +64,22 @@ stated in the README. Do not promise otherwise.
 
 A candidate route must pass, in order:
 
-1. trace answers and the exit IP **differs from the previous one**
-   (full string comparison — see the open question about IPv6 `/64` below),
+1. trace answers and the exit IP lands in an **egress block not yet tried**
+   (`ip_block`: IPv6 `/64`, IPv4 `/32`). The provider's free tier is counted per
+   block, so a new address in a seen block is skipped without a probe. The
+   previous IP's block is seeded as tried.
 2. TLS handshake to `GATEWAY_URL` (`https://opencode.ai/`) succeeds,
 3. unless `PROBE=0`: a throwaway session actually answers
    (`opencode run --format json --standalone --archived "reply with the word ok"`),
    deleted afterwards. This is a real model call and costs one free-tier request.
+   It runs in `$FOLDER` (fallback `$HOME`) so project config and model match the
+   TUI. `classify` decides whether the answer is a limit (not a bare grep) and
+   the matched snippet is logged.
+
+`hunt` caps fresh blocks at `ROTATE_TRIES` and total rotations at
+`2 * ROTATE_TRIES`; burned blocks are remembered too. Exhaustion messages
+distinguish "never left the limited block", "N of M new blocks were limited
+too", and the generic attempt failure.
 
 ## OpenCode server
 
@@ -157,7 +168,7 @@ wins** (`RESUME_MODE=last ./start` works even with a config file). Keys in
 | `GATEWAY_URL` | `https://opencode.ai/` | TLS reachability check |
 | `PAT_ROTATE`, `PAT_ASK`, `PAT_NOOP` | see above | limit classes |
 | `ASK_COOLDOWN` | 600 | seconds between unattended `ask` rotations |
-| `ROTATE_TRIES`, `ROTATE_COOLDOWN`, `ROUTE_WAIT` | 8, 2, 15 | rotation attempts and pacing |
+| `ROTATE_TRIES`, `ROTATE_COOLDOWN`, `ROUTE_WAIT` | 8, 2, 15 | fresh-block attempts and pacing (total rotations capped at `2 * ROTATE_TRIES`) |
 | `ROTATE_GATE_MAX`, `ROTATE_GATE_WINDOW` | 5, 1800 | loop guard |
 | `PROBE`, `PROBE_TIMEOUT` | 1, 120 | throwaway-session check |
 | `RESUME_MODE`, `RESUME_MSG`, `RESUME_TEXT` | continue, `Continue`, empty | resume |
@@ -236,6 +247,8 @@ confirm a genuinely different exit IP.
 | empty `-c ""` resume | an edit deleted `token_guard`/`resume_message`; `bash -n` and the self-test still passed | isolated behaviour checks; helpers are now covered |
 | a fix killed the tool's own shell | `pkill -f <pattern>` matches the command line running it | bracket trick (`pgrep -f 'prox[y].js'`) |
 | rotation ended with no TUI, `Continue` apparently sent | resume used `opencode run` against the shared background server; it kept the old route and could be wedged, so OP blocked with the TUI closed | resume is the reopened TUI's `--prompt`; all launches use `--standalone` |
+| rotation burned 8 probes saying "IP is already limited" and stopped | free tier is counted per egress block (IPv6 `/64`, IPv4 `/32`), so rotations within the same block always failed; `hunt` compared full addresses only | `ip_block()` compares blocks, skips tried/burned blocks without a probe, caps fresh blocks and total rotations separately, reports which outcome exhausted |
+| probe rejected for wrong reason | probe ran in `$HOME` (ignoring project model/config) and matched limits with a raw grep | probe runs in `$FOLDER` (fallback `$HOME`) and uses `classify()`, logging the matched snippet |
 
 ## Known limitations
 
@@ -250,11 +263,13 @@ confirm a genuinely different exit IP.
   (5 per 30 min) is the guard, not a suggestion.
 - `PROBE=1` spends one real free-tier request per rotation. `PROBE=0` skips it at
   the cost of accepting a route that has not spoken to the provider yet.
-- Same-IP guard compares the **full address**, not the IPv6 `/64`. Observed on
-  WARP: `2a09:bac5:7490:2d2::48:fd` → `2a09:bac5:7490:2d2::48:62` is accepted as
-  a rotation although the `/64` is identical. Open question: whether the free
-  tier keys on the address or the prefix. Decide with real limit data before
-  changing it — requiring a new `/64` would burn registrations that may be usable.
+- Rotation requires a new egress block (IPv6 `/64`, IPv4 `/32`) because the free
+  tier is counted per block. WARP can still hand out several addresses in one
+  `/64`; those rotations are skipped without a probe. In practice a live
+  rotation may need several WARP registrations before the `/64` changes, which
+  is why total rotations are allowed up to `2 * ROTATE_TRIES`. If the pool
+  returns only already-tried blocks, `hunt` reports that it never left the
+  limited block instead of probing them again.
 - The watcher follows the newest `*.log` by mtime and reads bytes written after
   it started. If OpenCode rotates or truncates its log mid-session, detection can
   miss lines.

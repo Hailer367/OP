@@ -17,7 +17,7 @@
 
 set -uo pipefail
 
-OP_VERSION=0.4.3
+OP_VERSION=0.4.4
 
 # Config keys that were already in the environment. A config file must not
 # override an explicit one-off override (EGRESS=warp ./start), so load_config
@@ -121,17 +121,11 @@ load_patterns() {
   log "patterns: rotate=${PAT_ROTATE:-none} ask=${PAT_ASK:-none} noop=${PAT_NOOP:-none}"
 }
 
-pat_any() {
-  local p=""
-  [ -n "$PAT_ROTATE" ] && p=$PAT_ROTATE
-  [ -n "$PAT_ASK" ] && p=${p:+$p|}$PAT_ASK
-  printf '%s' "$p"
-}
-
-is_limit_text() {
-  local p; p=$(pat_any)
-  [ -n "$p" ] || return 1
-  printf '%s' "$1" | grep -Eiq "$p"
+# A short snippet of the probe's error for the log, not the whole JSON blob.
+probe_reason() {
+  printf '%s' "$1" | tr '\n' ' ' \
+    | grep -Eoi '.{0,60}(free[- ]?limit|free usage|usage limit|limit reached|rate limit|too many requests|quota|429).{0,120}' \
+    | head -n1 | cut -c1-240
 }
 
 # rotate | ask | noop, nothing when no class matches. noop is checked first so
@@ -180,6 +174,37 @@ trace() {
 }
 current_ip()  { trace | sed -n 's/^ip=//p' | head -n1; }
 current_loc() { trace | sed -n 's/^loc=//p' | head -n1; }
+
+# The provider counts free usage per egress block: a /64 for IPv6 and a /32
+# for IPv4. A new address inside the same block gets the same limit, so a
+# rotation only counts when the block changes. This is the key used both to
+# compare routes and to remember blocks the probe already rejected.
+ip_block() {
+  local ip=$1 head tail missing i pad
+  local -a h=() t=() all=() out=()
+  case $ip in
+    *:*)
+      if [[ $ip == *::* ]]; then
+        head=${ip%%::*}; tail=${ip#*::}
+        [ -n "$head" ] && IFS=: read -ra h <<<"$head"
+        [ -n "$tail" ] && IFS=: read -ra t <<<"$tail"
+        missing=$((8 - ${#h[@]} - ${#t[@]}))
+        all=("${h[@]}")
+        for ((i = 0; i < missing; i++)); do all+=(0); done
+        all+=("${t[@]}")
+      else
+        IFS=: read -ra all <<<"$ip"
+      fi
+      for ((i = 0; i < 4; i++)); do
+        printf -v pad '%x' "0x${all[$i]:-0}"
+        out+=("$pad")
+      done
+      (IFS=:; printf '%s::/64' "${out[*]}")
+      ;;
+    *.*) printf '%s/32' "$ip" ;;
+    *)   printf '%s' "$ip" ;;
+  esac
+}
 
 # The trace answering is not the gateway answering. A route that fails TLS here
 # fails the chat a minute later with "SSL handshake failed ... net_error -202".
@@ -461,14 +486,22 @@ rot_gate() {
 }
 
 # hunt: rotate until a route answers the trace, finishes TLS with the gateway,
-# shows a different exit IP, and (with PROBE=1) survives a throwaway chat.
+# lands in a new egress block, and (with PROBE=1) survives a throwaway chat.
+# Addresses inside a block already tried would just hit the same limit, so
+# they are skipped without spending a probe. ROTATE_TRIES caps the number of
+# fresh blocks tried; repeated blocks may add rotations up to twice that.
 hunt() {
   [ "$METHOD" = none ] && { err 'egress is none: nothing to rotate'; return 1; }
-  local prev ip loc i t start same=0
+  local prev ip loc blk t start fresh=0 rot=0 repeated=0 burned=0
+  local max_rot=$((ROTATE_TRIES * 2)) tries=$ROTATE_TRIES
+  [ "$max_rot" -lt "$tries" ] && max_rot=$tries
+  local -A tried=()
   prev=$(current_ip)
+  [ -n "$prev" ] && tried[$(ip_block "$prev")]=1
   start=$(date +%s)
-  for ((i = 1; i <= ROTATE_TRIES; i++)); do
-    printf '  [%d/%d] rotating...\n' "$i" "$ROTATE_TRIES"
+  while [ "$fresh" -lt "$tries" ] && [ "$rot" -lt "$max_rot" ]; do
+    rot=$((rot + 1))
+    printf '  [%d/%d] rotating...\n' "$((fresh + 1))" "$tries"
     if ! egress_rotate; then warn 'rotation failed'; log 'rotate failed'; sleep "$ROTATE_COOLDOWN"; continue; fi
     ip=""
     local end=$((SECONDS + ROUTE_WAIT))
@@ -480,38 +513,60 @@ hunt() {
     done
     if [ -z "$ip" ]; then warn 'route not answering'; log 'rotate route_down'; sleep "$ROTATE_COOLDOWN"; continue; fi
     if ! gateway_ok; then warn 'route answers the trace but fails TLS to the gateway'; log 'rotate tls_broken'; sleep "$ROTATE_COOLDOWN"; continue; fi
-    ok "exit IP $ip (${loc:-??}) in $(( $(date +%s) - start ))s"
-    if [ -n "$prev" ] && [ "$ip" = "$prev" ]; then
-      same=$((same + 1)); warn "same IP as before ($same/$ROTATE_TRIES)"
-      [ "$same" -ge "$ROTATE_TRIES" ] && { err 'rotation keeps returning the same IP'; log 'rotate same_ip'; return 1; }
+    blk=$(ip_block "$ip")
+    if [ -n "${tried[$blk]:-}" ]; then
+      repeated=$((repeated + 1))
+      warn "exit $ip is in block $blk (already tried), rotating again"
+      log "rotate repeat ip=$ip block=$blk"
       sleep "$ROTATE_COOLDOWN"; continue
     fi
-    same=0
+    ok "exit IP $ip (${loc:-??}) block $blk in $(( $(date +%s) - start ))s"
+    fresh=$((fresh + 1)); tried[$blk]=1
     if [ "$PROBE" = 1 ]; then
       probe_ip; case $? in
-        0) log "rotate accepted ip=$ip"; return 0 ;;
-        1) warn 'IP is already limited, rotating again'; log "rotate burned ip=$ip"; prev=$ip; sleep "$ROTATE_COOLDOWN"; continue ;;
-        *) warn 'probe could not answer (not a limit): keeping the route'; log "rotate probe_broken ip=$ip"; return 0 ;;
+        0) log "rotate accepted ip=$ip block=$blk"; return 0 ;;
+        1) burned=$((burned + 1))
+           warn "IP is already limited (block $blk), rotating again"
+           log "rotate burned ip=$ip block=$blk"
+           sleep "$ROTATE_COOLDOWN"; continue ;;
+        *) warn 'probe could not answer (not a limit): keeping the route'; log "rotate probe_broken ip=$ip block=$blk"; return 0 ;;
       esac
     fi
-    log "rotate accepted ip=$ip"; return 0
+    log "rotate accepted ip=$ip block=$blk"; return 0
   done
-  err "no usable route after $ROTATE_TRIES attempts"
+  if [ "$fresh" -eq 0 ]; then
+    err "rotation never left the limited block after $rot tries"
+    log "rotate no_new_block tries=$rot repeats=$repeated"
+  elif [ "$burned" -gt 0 ]; then
+    err "no usable route: $burned of $fresh new blocks were limited too ($repeated repeats)"
+    log "rotate exhausted fresh=$fresh burned=$burned repeats=$repeated"
+  else
+    err "no usable route after $ROTATE_TRIES attempts"
+  fi
   return 1
 }
 
 # probe_ip: 0 usable, 1 limited, 2 the probe itself is broken.
 # --standalone matters: the shared server ignores the proxy env, so without it
-# the probe would test the old route instead of the new one.
+# the probe would test the old route instead of the new one. It runs in the
+# chat's folder so project config (including the chosen model) applies, just
+# like the TUI it is about to reopen.
 probe_ip() {
   [ "$PROBE" = 1 ] || return 0
-  local out rc sid
+  local out rc sid kind dir=$FOLDER why
+  [ -d "$dir" ] || dir=$HOME
   export_proxy
-  out=$(cd "$HOME" && timeout -k 5 "$PROBE_TIMEOUT" "${OC_CMD[@]}" run --format json --standalone --archived \
+  out=$(cd "$dir" && timeout -k 5 "$PROBE_TIMEOUT" "${OC_CMD[@]}" run --format json --standalone --archived \
         "reply with the word ok" 2>&1); rc=$?
   sid=$(printf '%s' "$out" | grep -o 'ses_[A-Za-z0-9]*' | head -n1)
   [ -n "$sid" ] && timeout 20 "${OC_CMD[@]}" session delete --standalone "$sid" >/dev/null 2>&1
-  if is_limit_text "$out"; then return 1; fi
+  kind=$(classify "$out") || kind=""
+  if [ "$kind" = rotate ] || [ "$kind" = ask ]; then
+    why=$(probe_reason "$out")
+    [ -n "$why" ] || why=$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)
+    log "probe limited kind=$kind: $why"
+    return 1
+  fi
   [ "$rc" = 0 ] && return 0
   log "probe rc=$rc: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
   return 2

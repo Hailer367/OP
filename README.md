@@ -85,13 +85,17 @@ It prints the HTTP proxy URL it created, or nothing when the host route changed.
 
 ## What a rotation checks
 
-1. The route answers the trace endpoint, and the exit IP differs from the old one
-   (the full address, not just the IPv6 `/64`).
+1. The route answers the trace endpoint, and the exit IP lands in a new
+   **egress block** (IPv6 `/64`, IPv4 `/32`). The free tier counts usage per
+   block, so a new address in an already-tried `/64` would hit the same limit;
+   those rotations are skipped without a probe.
 2. A TLS handshake with `opencode.ai` succeeds through that same route. An exit
    that answers the trace but fails here is the one that kills the chat a minute
    later with `SSL handshake failed ... net_error -202`.
 3. A throwaway session (`run --standalone --archived`) gets an answer and is then
-   deleted. A limit answer means the IP is burned; the next one is tried.
+   deleted. A limit answer means the block is burned; OP remembers it and tries
+   the next block. `ROTATE_TRIES` limits fresh blocks tried; repeated-block
+   rotations are allowed up to twice that before OP gives up with the reason.
 
 Only then does OP reopen the TUI: `--standalone --continue --prompt Continue`.
 The chat is on screen before the resumed turn starts, so a slow turn (or a stale
@@ -165,7 +169,7 @@ Useful keys:
 EGRESS=auto
 OC=opencode
 PROXY_LIST=
-ROTATE_TRIES=8
+ROTATE_TRIES=8        # fresh egress blocks tried per limit
 ROTATE_GATE_MAX=5
 PROBE=1
 RESUME_MSG=continue

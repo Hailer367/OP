@@ -377,38 +377,70 @@ warp_rotate() {
 }
 
 # ---------------------------------------------------------------- egress: TOR
+# Use Tor's own HTTPTunnelPort instead of a separate privoxy: it needs no
+# config file outside the state dir (Ubuntu's privoxy AppArmor profile blocks
+# that), and it avoids colliding with a system tor/privoxy on 9050/8118.
+tor_pid() {
+  local p cmd
+  p=$(cat "$STATE/tor.pid" 2>/dev/null)
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
+  cmd=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null) || return 1
+  [[ $cmd == *"DataDirectory $STATE/tor"* ]] || return 1
+  printf '%s' "$p"
+}
 tor_start() {
-  have tor && have privoxy || return 1
-  if ! port_open "$TOR_SOCKS"; then
-    : >"$STATE/tor.log"
-    tor --SocksPort "127.0.0.1:$TOR_SOCKS" --DataDirectory "$STATE/tor" \
-        --Log "notice file $STATE/tor.log" >/dev/null 2>&1 &
-    echo $! >"$STATE/tor.pid"
-    local i
-    for ((i = 0; i < TOR_WAIT; i++)); do
-      grep -q 'Bootstrapped 100%' "$STATE/tor.log" 2>/dev/null && break
+  have tor || return 1
+  local tp ts th i
+  tp=$(tor_pid)
+  if [ -n "$tp" ]; then
+    ts=$(cat "$STATE/tor.socks" 2>/dev/null)
+    th=$(cat "$STATE/tor.http" 2>/dev/null)
+    if [ -n "$ts" ] && [ -n "$th" ] && port_open "$ts" && port_open "$th"; then
+      TOR_SOCKS=$ts; TOR_HTTP=$th
+      PROXY_URL="http://127.0.0.1:$TOR_HTTP"
+      gateway_ok && return 0
+    fi
+  fi
+  tor_stop
+  while port_open "$TOR_SOCKS"; do TOR_SOCKS=$((TOR_SOCKS + 1)); done
+  while port_open "$TOR_HTTP"; do TOR_HTTP=$((TOR_HTTP + 1)); done
+  : >"$STATE/tor.log"
+  tor --SocksPort "127.0.0.1:$TOR_SOCKS" \
+      --HTTPTunnelPort "127.0.0.1:$TOR_HTTP" \
+      --DataDirectory "$STATE/tor" \
+      --Log "notice file $STATE/tor.log" >/dev/null 2>&1 &
+  tp=$!
+  echo "$tp" >"$STATE/tor.pid"
+  echo "$TOR_SOCKS" >"$STATE/tor.socks"
+  echo "$TOR_HTTP" >"$STATE/tor.http"
+  for ((i = 0; i < TOR_WAIT; i++)); do
+    grep -q 'Bootstrapped 100%' "$STATE/tor.log" 2>/dev/null && break
+    kill -0 "$tp" 2>/dev/null || break
+    sleep 1
+  done
+  if ! grep -q 'Bootstrapped 100%' "$STATE/tor.log" 2>/dev/null; then
+    log 'tor bootstrap timed out'
+    tor_stop
+    PROXY_URL=""
+    return 1
+  fi
+  PROXY_URL="http://127.0.0.1:$TOR_HTTP"
+  gateway_ok || { PROXY_URL=""; return 1; }
+}
+tor_stop() {
+  local tp i
+  tp=$(tor_pid)
+  if [ -n "$tp" ]; then
+    kill "$tp" 2>/dev/null
+    for ((i = 0; i < 5; i++)); do
+      kill -0 "$tp" 2>/dev/null || break
       sleep 1
     done
   fi
-  printf 'listen-address 127.0.0.1:%s\nforward-socks5t / 127.0.0.1:%s .\n' "$TOR_HTTP" "$TOR_SOCKS" >"$STATE/privoxy.conf"
-  if ! port_open "$TOR_HTTP"; then
-    privoxy --no-daemon "$STATE/privoxy.conf" >/dev/null 2>&1 &
-    echo $! >"$STATE/privoxy.pid"
-    port_wait "$TOR_HTTP" up 10
-  fi
-  PROXY_URL="http://127.0.0.1:$TOR_HTTP"
-  gateway_ok
-}
-tor_stop() {
-  local tp
-  tp=$(cat "$STATE/tor.pid" 2>/dev/null)
-  if [ -n "$tp" ] && tr '\0' ' ' <"/proc/$tp/cmdline" 2>/dev/null | grep -q "DataDirectory $STATE/tor"; then
-    kill "$tp" 2>/dev/null
-  fi
   pkill -f "DataDirectory $STATE/tor" 2>/dev/null
-  rm -f "$STATE/tor.pid"
+  rm -f "$STATE/tor.pid" "$STATE/tor.socks" "$STATE/tor.http"
 }
-tor_rotate() { tor_stop; port_wait "$TOR_SOCKS" down 5; tor_start; }
+tor_rotate() { tor_stop; tor_start; }
 
 # ---------------------------------------------------------------- egress: PROXY list
 proxy_pick() {
@@ -454,7 +486,7 @@ resolve_method() {
         warp_detect
         if warp_up; then METHOD=warp; fi
       fi
-      if [ "$METHOD" = none ] && have tor && have privoxy && tor_start; then METHOD=tor; fi
+      if [ "$METHOD" = none ] && have tor && tor_start; then METHOD=tor; fi
       if [ "$METHOD" = none ] && proxy_pick; then METHOD=proxy; fi
       ;;
     warp)  warp_installed || warp_install; warp_detect; if ! warp_up; then log 'warp did not come up'; METHOD=none; PROXY_URL=""; fi ;;
@@ -496,7 +528,7 @@ rot_gate() {
 # Addresses inside a block already tried would just hit the same limit, so
 # they are skipped without spending a probe. ROTATE_TRIES caps the number of
 # fresh blocks tried; repeated blocks may add rotations up to twice that.
-hunt() {
+hunt_method() {
   [ "$METHOD" = none ] && { err 'egress is none: nothing to rotate'; return 1; }
   local prev ip loc blk t start fresh=0 rot=0 repeated=0 burned=0
   local max_rot=$((ROTATE_TRIES * 2)) tries=$ROTATE_TRIES
@@ -548,6 +580,33 @@ hunt() {
     log "rotate exhausted fresh=$fresh burned=$burned repeats=$repeated"
   else
     err "no usable route after $ROTATE_TRIES attempts"
+  fi
+  return 1
+}
+
+# In auto mode, WARP gets its full rotation budget first. Only after every
+# WARP rotation has failed, fall back to Tor and try rotating on it as well.
+hunt() {
+  [ "$METHOD" = none ] && { err 'egress is none: nothing to rotate'; return 1; }
+  local first=$METHOD
+  hunt_method && return 0
+  if [ "$EGRESS" = auto ] && [ "$first" = warp ]; then
+    if ! have tor; then
+      warn 'WARP failed and Tor is unavailable (need tor)'
+      log 'warp exhausted; tor unavailable'
+      return 1
+    fi
+    warn 'WARP rotations exhausted; switching to Tor'
+    log 'rotate fallback warp->tor'
+    PROXY_URL=""
+    if tor_start; then
+      METHOD=tor
+      log "egress=tor proxy=$PROXY_URL"
+      hunt_method && return 0
+    else
+      warn 'Tor did not come up'
+      log 'tor did not come up'
+    fi
   fi
   return 1
 }
@@ -849,7 +908,7 @@ config: $CONFIG   (an environment variable wins over the file)
 
 egress
   warp    cloudflare WARP through warp-cli (rotates by re-registering)
-  tor     tor + privoxy bridge (rotates by restarting the circuit)
+  tor     tor HTTP tunnel (rotates by restarting the circuit)
   proxy   http proxies from PROXY_LIST, any text with ip:port in it
   exec    your own EGRESS_CMD that builds the tunnel and prints its proxy url
   none    plain route, no rotation

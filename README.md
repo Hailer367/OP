@@ -42,12 +42,14 @@ not to OP: interrupting a response will not take the supervisor down with it.
 ## Egress
 
 `auto` (the default) installs WARP if needed, brings it up, and only falls back to
-TOR or a proxy list when WARP cannot be used.
+TOR or a proxy list when WARP cannot be used. If a limit triggers rotation, WARP
+gets the full `ROTATE_TRIES` budget first; only after all of those fail does OP
+switch to Tor and try another `ROTATE_TRIES` rotations on Tor.
 
 | method | needs | rotation |
 |---|---|---|
 | `warp` | `warp-cli` + `warp-svc`, root or passwordless sudo | re-register, reconnect |
-| `tor` | `tor` + `privoxy` | restart the circuit |
+| `tor` | `tor` | restart the circuit |
 | `proxy` | `curl` + `PROXY_LIST` | next proxy that answers |
 | `exec` | your `EGRESS_CMD` | your command runs again |
 | `none` | — | no rotation |
@@ -72,6 +74,20 @@ costs one — that is what the loop guard is for.
 
 `PROXY_LIST` is a URL or a local file, any format: every `ip:port` in it is a
 candidate. Free lists are unreliable; WARP is faster and steadier.
+
+### Tor
+
+Tor needs only the `tor` package:
+
+```bash
+sudo apt-get install -y tor
+```
+
+OP starts its own private Tor instance and uses Tor's HTTP tunnel port directly
+(no `privoxy`). When a rotation runs under `auto` and WARP uses up its
+`ROTATE_TRIES` attempts without finding a usable route, OP switches to Tor and
+tries another `ROTATE_TRIES` rotations on fresh Tor circuits. A system Tor already
+listening on `9050`/`8118` is left alone; OP picks free ports next to it.
 
 `exec` is the escape hatch for anything else — WireGuard, an SSH SOCKS tunnel,
 Mullvad, a cloud function:

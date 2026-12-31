@@ -39,6 +39,8 @@ stated in the README. Do not promise otherwise.
 2. **`resolve_method`** brings up egress in this order for `auto`:
    WARP (install if missing) → TOR → proxy list → otherwise plain route.
    `warp`, `tor`, `proxy`, `exec`, `none` force one method.
+   During rotation in `auto`, `hunt` gives WARP its full `ROTATE_TRIES` budget
+   and only then falls back to Tor, which gets its own `ROTATE_TRIES` budget.
 3. **Header**: egress, proxy URL, exit IP, log path. Warns if there is no
    terminal to draw on.
 4. **Loop**, once per chat launch:
@@ -97,7 +99,7 @@ was the rotation that resumed into nothing.
 | method | how it rotates | notes |
 |---|---|---|
 | `warp` | disconnect → delete registration → new registration → proxy mode → connect | exit IP is IPv6 here; each rotation is a new Cloudflare registration, so it cannot be hammered |
-| `tor` | restart tor (new circuit) | needs `tor` + `privoxy`; `TOR_SOCKS`, `TOR_HTTP` |
+| `tor` | restart tor (new circuit) | needs only `tor`; uses its HTTPTunnelPort (`TOR_SOCKS`, `TOR_HTTP`), saved in state and auto-incremented when occupied |
 | `proxy` | next `ip:port` from `PROXY_LIST` (URL or file) | free lists are unreliable |
 | `exec` | runs `EGRESS_CMD` again; it prints the proxy URL | generic escape hatch, also used by tests |
 | `none` | cannot rotate | `hunt` fails, OP stops with a clear message |
@@ -250,6 +252,8 @@ confirm a genuinely different exit IP.
 | rotation burned 8 probes saying "IP is already limited" and stopped | free tier is counted per egress block (IPv6 `/64`, IPv4 `/32`), so rotations within the same block always failed; `hunt` compared full addresses only | `ip_block()` compares blocks, skips tried/burned blocks without a probe, caps fresh blocks and total rotations separately, reports which outcome exhausted |
 | probe rejected for wrong reason | probe ran in `$HOME` (ignoring project model/config) and matched limits with a raw grep | probe runs in `$FOLDER` (fallback `$HOME`) and uses `classify()`, logging the matched snippet |
 | WARP registration failed asking to accept TOS | `warp_detect` probed `--accept-tos` with `warp-cli status` before `warp-svc` was started, so the flag was dropped | detect `--accept-tos` from `warp-cli --help`, which works without the daemon |
+| Tor never came up: privoxy `can't open configuration file ... Permission denied` | Ubuntu's privoxy AppArmor profile only allows files under `/etc/privoxy`; the generated state-dir config was denied | use Tor's own `HTTPTunnelPort` instead of privoxy |
+| `auto` stopped after WARP ran out of rotations | `hunt` only retried the current backend | after WARP's full `ROTATE_TRIES` budget fails, start Tor and give it its own `ROTATE_TRIES` budget |
 
 ## Known limitations
 

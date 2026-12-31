@@ -1,0 +1,106 @@
+# Flare — run OP as a self-hosted proxy node on a GitHub-hosted runner.
+#
+# Clones Hailer367/OP, then runs `./start proxy` for the life of the job.
+# `./start proxy` registers through the Cloudflare Worker, advertises a public
+# IP:PROXY_PORT, serves authenticated HTTP/CONNECT proxy traffic, heartbeats
+# every 30 seconds, and unregisters on clean exit. The job stays up until it is
+# cancelled manually or GitHub's 6-hour job limit terminates it.
+#
+# Reachability: GitHub-hosted runners have no inbound public port. When the
+# optional TAILSCALE_AUTHKEY secret is configured, the job joins that tailnet
+# and advertises its Tailscale IPv4 as PROXY_PUBLIC_IP, so the main OP server
+# (also on that tailnet) can reach the proxy directly over 100.x:8888. Without
+# the secret the job still runs, but it will advertise its NAT egress IP and
+# the main server may not be able to connect to it.
+#
+# Optional repo configuration (defaults already work with main OP):
+#   variable OP_REGISTRY_URL    override REGISTRY_URL (default built into OP)
+#   secret   OP_REGISTRY_TOKEN  override the shared pool token
+#   variable OP_PROXY_PORT      override the node listen/advertised port (8888)
+#
+# Each run creates a fresh node ID and password in its own ephemeral runner,
+# and a unique Tailscale hostname when Tailscale is enabled, so multiple Flare
+# runs can serve as concurrent proxy nodes. No shared concurrency group is set
+# on purpose.
+
+name: Flare
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proxy-node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Join Tailscale network (optional)
+        shell: bash
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          set -uo pipefail
+          if [ -z "${TAILSCALE_AUTHKEY:-}" ]; then
+            echo "::warning::TAILSCALE_AUTHKEY is not configured; continuing without Tailscale. This runner has no inbound public port, so main OP may not be able to reach the proxy node."
+            exit 0
+          fi
+          if ! command -v tailscale >/dev/null 2>&1; then
+            if ! curl -fsSL https://tailscale.com/install.sh | sh; then
+              echo "::warning::Could not install Tailscale; continuing without it."
+              exit 0
+            fi
+          fi
+          HOSTNAME="op-proxy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if ! sudo tailscale up \
+              --authkey="$TAILSCALE_AUTHKEY" \
+              --hostname="$HOSTNAME" \
+              --accept-routes \
+              --reset \
+              --timeout=30s; then
+            echo "::warning::Tailscale login failed; continuing without it."
+            exit 0
+          fi
+          IP=""
+          for _ in $(seq 1 30); do
+            IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+            [ -n "$IP" ] && break
+            sleep 2
+          done
+          if [ -z "$IP" ]; then
+            echo "::warning::Tailscale did not assign an IPv4 address; continuing without it."
+            exit 0
+          fi
+          echo "PROXY_PUBLIC_IP=$IP" >> "$GITHUB_ENV"
+          echo "Tailscale ready: host=$HOSTNAME ip=$IP"
+
+      - name: Clone OP
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/Hailer367/OP.git OP
+          chmod +x OP/start
+
+      - name: Run OP proxy node
+        working-directory: OP
+        shell: bash
+        env:
+          REGISTRY_URL: ${{ vars.OP_REGISTRY_URL }}
+          REGISTRY_TOKEN: ${{ secrets.OP_REGISTRY_TOKEN }}
+          PROXY_PORT: ${{ vars.OP_PROXY_PORT }}
+        run: |
+          set -euo pipefail
+          echo "Starting OP proxy node (job timeout: 360 minutes)..."
+          echo "Cancel this workflow to stop the node."
+          ./start proxy
+
+      - name: Leave Tailscale network
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if command -v tailscale >/dev/null 2>&1; then
+            sudo tailscale logout || true
+          fi

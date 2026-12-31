@@ -2,9 +2,10 @@
 # Anything here can also be set in the environment.
 
 # auto | warp | tor | proxy | exec | none
+# auto rotation order: self-hosted proxy pool -> WARP -> Tor
 EGRESS=auto
 
-# install missing Cloudflare WARP, Tor and OpenCode (npm @opencode/cli)
+# install missing Cloudflare WARP, Tor, Python 3 and OpenCode (npm @opencode/cli)
 # on first run when possible (needs root or passwordless sudo)
 AUTO_INSTALL=1
 
@@ -16,6 +17,7 @@ PROXY_LIST=
 
 # attempts per limit, and how long a new route may take to answer
 ROTATE_TRIES=8
+PROXY_TRIES=8          # default follows ROTATE_TRIES when empty
 ROUTE_WAIT=15
 ROTATE_COOLDOWN=2
 
@@ -50,3 +52,30 @@ RESUME_TEXT=
 
 # cap the activity log
 LOG_MAX_KB=1024
+
+# ---------------------------------------------------------------- self-hosted proxy pool
+# Shared token required by both the main OP registry listener and proxy nodes.
+# A built-in default is used when empty, so clones work with no config edits.
+# Override with the same private value on the main server and every node to
+# lock the pool down; keep custom values out of git.
+REGISTRY_TOKEN=
+
+# Cloudflare Worker relay used by proxy nodes (stateless, forwards to main OP)
+REGISTRY_URL=https://op.nahidwin701.workers.dev
+
+# Main OP registry listener (the Worker's UPSTREAM points here)
+REGISTRY_PORT=8080
+REGISTRY_BIND=0.0.0.0
+
+# Proxy node settings used by ./start proxy
+PROXY_ID=
+PROXY_PORT=8888
+PROXY_BIND=0.0.0.0
+PROXY_USER=op
+PROXY_PASS=
+PROXY_PUBLIC_IP=
+PROXY_HEARTBEAT=30
+
+# Main OP pool liveness / cooldown settings (seconds)
+PROXY_TTL=120
+PROXY_BAD_TTL=1800

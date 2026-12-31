@@ -35,6 +35,19 @@ FOLDER=${FOLDER:-$PWD}           # folder the chat lives in
 PROXY_LIST=${PROXY_LIST:-}       # url or file, any text: every ip:port in it is a candidate
 PROXY_TRY_MAX=${PROXY_TRY_MAX:-40}      # proxies probed per rotation
 PROXY_TIMEOUT=${PROXY_TIMEOUT:-8}       # seconds per proxy probe
+PROXY_ID=${PROXY_ID:-}                  # proxy-node id (default: generated and kept in state)
+PROXY_PORT=${PROXY_PORT:-8888}          # proxy-node listen port
+PROXY_BIND=${PROXY_BIND:-0.0.0.0}       # proxy-node listen address
+PROXY_USER=${PROXY_USER:-op}            # proxy-node BasicAuth user
+PROXY_PASS=${PROXY_PASS:-}              # proxy-node BasicAuth pass (generated if empty)
+PROXY_PUBLIC_IP=${PROXY_PUBLIC_IP:-}    # override public IP advertised by a proxy node
+PROXY_HEARTBEAT=${PROXY_HEARTBEAT:-30}  # proxy-node registration heartbeat seconds
+PROXY_TTL=${PROXY_TTL:-120}             # main registry entry lifetime seconds
+PROXY_BAD_TTL=${PROXY_BAD_TTL:-1800}    # skip a failed proxy this long
+REGISTRY_URL=${REGISTRY_URL:-https://op.nahidwin701.workers.dev}
+REGISTRY_TOKEN=${REGISTRY_TOKEN:-op-pool-8515abed2fcc0edd38564516e4719ebd} # shared pool token (override on main + nodes)
+REGISTRY_PORT=${REGISTRY_PORT:-8080}    # main registry listen port (Worker forwards here)
+REGISTRY_BIND=${REGISTRY_BIND:-0.0.0.0} # main registry listen address
 WARP_PORT=${WARP_PORT:-40000}           # warp-cli proxy port
 WARP_WAIT=${WARP_WAIT:-15}              # seconds to wait for WARP to connect
 TOR_SOCKS=${TOR_SOCKS:-9050}
@@ -54,6 +67,7 @@ RESUME_MODE=${RESUME_MODE:-continue}     # continue | last | custom
 RESUME_TEXT=${RESUME_TEXT:-}
 LOG_MAX_KB=${LOG_MAX_KB:-1024}
 ROTATE_TRIES=${ROTATE_TRIES:-8}          # route attempts per limit
+PROXY_TRIES=${PROXY_TRIES:-}            # self-hosted proxies tried per limit (default: ROTATE_TRIES)
 ROTATE_COOLDOWN=${ROTATE_COOLDOWN:-2}    # seconds between failed attempts
 ROUTE_WAIT=${ROUTE_WAIT:-15}             # seconds a new route may take to answer
 ROTATE_GATE_MAX=${ROTATE_GATE_MAX:-5}    # rotations allowed per ROTATE_GATE_WINDOW
@@ -78,12 +92,24 @@ OC_DATA=${OC_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode}
 AUTH=${AUTH:-$OC_DATA/auth.json}
 AUTH_SNAP=${AUTH_SNAP:-$STATE/auth.json}
 PATTERNS=${PATTERNS:-$(dirname "$CONFIG")/patterns.conf}
+REGISTRY_DIR=${REGISTRY_DIR:-$STATE/registry}
+REGISTRY_PID=${REGISTRY_PID:-$STATE/registry.pid}
+REGISTRY_LOG=${REGISTRY_LOG:-$STATE/registry.log}
+REGISTRY_SERVICE_PY=${REGISTRY_SERVICE_PY:-$STATE/registry_service.py}
+PROXY_USED=${PROXY_USED:-$STATE/proxies.used}
+PROXY_BAD=${PROXY_BAD:-$STATE/proxies.bad}
+PROXY_ID_FILE=${PROXY_ID_FILE:-$STATE/proxy.id}
+PROXY_PASS_FILE=${PROXY_PASS_FILE:-$STATE/proxy.pass}
+PROXY_LOG=${PROXY_LOG:-$STATE/proxy.log}
+PROXY_SERVICE_PY=${PROXY_SERVICE_PY:-$STATE/proxy_server.py}
+REGISTRY_STARTED_PID=""
 
-RESERVED=" STATE LOG CONFIG OC_PID LIMIT_FLAG ROT_HIST OC_LOG_DIR SELF SELF_DIR METHOD PROXY_URL OC_CMD "
+RESERVED=" STATE LOG CONFIG OC_PID LIMIT_FLAG ROT_HIST OC_LOG_DIR SELF SELF_DIR METHOD PROXY_URL OC_CMD REGISTRY_STARTED_PID "
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LOG" 2>/dev/null; }
+redact_url() { printf '%s' "${1:-}" | sed -E 's#(https?://)[^/@]+@#\1***@#'; }
 say()  { printf '\033[%sm%s\033[0m\n' "$1" "$2"; }
 ok()   { say 32 "  $*"; }
 warn() { say 33 "  $*"; }
@@ -236,6 +262,32 @@ root_run() {
   if [ "$(id -u)" -eq 0 ]; then "$@"
   elif have sudo && sudo -n true 2>/dev/null; then sudo -n "$@"
   else return 1; fi
+}
+
+# Used by the main registry listener and the `./start proxy` node server.
+python3_ensure() {
+  have python3 && return 0
+  if [ "${AUTO_INSTALL:-1}" != 1 ]; then log 'python3 missing, auto-install off'; return 1; fi
+  if ! root_run true; then
+    warn 'python3 is missing; installing it needs root (sudo ./start)'
+    log 'python3 missing, no root'
+    return 1
+  fi
+  say 36 '  installing Python 3 (one time)'
+  local got=0
+  if have apt-get; then
+    root_run env DEBIAN_FRONTEND=noninteractive apt-get update -qq >>"$LOG" 2>&1
+    root_run env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >>"$LOG" 2>&1 && got=1
+  elif have dnf; then
+    root_run dnf install -y python3 >>"$LOG" 2>&1 && got=1
+  elif have yum; then
+    root_run yum install -y python3 >>"$LOG" 2>&1 && got=1
+  fi
+  hash -r
+  if [ "$got" = 1 ] && have python3; then ok 'Python 3 installed'; return 0; fi
+  warn 'could not install python3 automatically'
+  log 'python3 install failed'
+  return 1
 }
 
 warp_install_apt() {
@@ -497,6 +549,211 @@ proxy_pick() {
   return 1
 }
 
+# ---------------------------------------------------------------- proxy registry (main side)
+# Nodes POST /register through the Cloudflare Worker; the Worker only forwards
+# to this listener, and the main OP keeps all state locally in the registry dir.
+registry_service_alive() {
+  local p cmd
+  p=$(cat "$REGISTRY_PID" 2>/dev/null)
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
+  cmd=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null) || return 1
+  [[ $cmd == *"$REGISTRY_SERVICE_PY"* ]] || return 1
+  printf '%s' "$p"
+}
+
+registry_service_start() {
+  [ -n "${REGISTRY_TOKEN:-}" ] || { log 'registry service off: REGISTRY_TOKEN is empty'; return 0; }
+  registry_service_alive >/dev/null && return 0
+  python3_ensure || { log 'registry service off: python3 unavailable'; return 0; }
+  mkdir -p "$REGISTRY_DIR" 2>/dev/null
+  chmod 700 "$REGISTRY_DIR" 2>/dev/null
+  : >"$REGISTRY_LOG"
+  chmod 600 "$REGISTRY_LOG" 2>/dev/null
+  cat >"$REGISTRY_SERVICE_PY" <<'OPREG'
+#!/usr/bin/env python3
+import hmac, ipaddress, json, os, re, socket, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TOKEN = os.environ.get("OP_REGISTRY_TOKEN", "")
+DIR = os.environ.get("OP_REGISTRY_DIR", "")
+TTL = int(os.environ.get("OP_REGISTRY_TTL", "120"))
+BIND = os.environ.get("OP_REGISTRY_BIND", "0.0.0.0")
+PORT = int(os.environ.get("OP_REGISTRY_PORT", "8080"))
+ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+CRED_RE = re.compile(r"^[A-Za-z0-9._~+,\-]{1,128}$")
+
+
+def cleanup():
+    now = time.time()
+    try:
+        names = os.listdir(DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".proxy"):
+            continue
+        path = os.path.join(DIR, name)
+        try:
+            with open(path) as f:
+                parts = f.read().rstrip("\n").split("\t")
+            if len(parts) != 6 or now - float(parts[5]) > TTL:
+                os.unlink(path)
+        except Exception:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def valid_entry(msg):
+    if not isinstance(msg, dict):
+        return None
+    node, ip, port = msg.get("id"), msg.get("ip"), msg.get("port")
+    user, pw = msg.get("user"), msg.get("pass")
+    if not isinstance(node, str) or not ID_RE.match(node):
+        return None
+    if not isinstance(ip, str):
+        return None
+    try:
+        ip = str(ipaddress.ip_address(ip))
+    except Exception:
+        return None
+    try:
+        port = int(port)
+    except Exception:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    for value in (user, pw):
+        if not isinstance(value, str) or not CRED_RE.match(value):
+            return None
+    return node, ip, port, user, pw
+
+
+def write_entry(node, ip, port, user, pw):
+    path = os.path.join(DIR, node + ".proxy")
+    tmp = path + ".tmp." + str(os.getpid()) + "." + str(time.time_ns())
+    line = "\t".join([node, ip, str(port), user, pw, str(int(time.time()))]) + "\n"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(line)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "OPRegistry/1"
+
+    def log_message(self, *args):
+        pass
+
+    def send_json(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def check_token(self):
+        got = self.headers.get("Authorization", "")
+        return bool(TOKEN) and hmac.compare_digest(got, "Bearer " + TOKEN)
+
+    def do_GET(self):
+        if self.path.split("?")[0] in ("/", "/health"):
+            self.send_json(200, {"ok": True})
+        else:
+            self.send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path not in ("/register", "/unregister"):
+            return self.send_json(404, {"error": "not found"})
+        if not self.check_token():
+            return self.send_json(401, {"error": "unauthorized"})
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            n = 0
+        if n <= 0 or n > 4096:
+            return self.send_json(400, {"error": "bad body"})
+        try:
+            msg = json.loads(self.rfile.read(n))
+        except Exception:
+            return self.send_json(400, {"error": "bad json"})
+        cleanup()
+        if path == "/register":
+            entry = valid_entry(msg)
+            if not entry:
+                return self.send_json(400, {"error": "invalid entry"})
+            try:
+                write_entry(*entry)
+            except Exception:
+                return self.send_json(500, {"error": "write failed"})
+            return self.send_json(200, {"ok": True, "id": entry[0]})
+        node = msg.get("id") if isinstance(msg, dict) else None
+        if isinstance(node, str) and ID_RE.match(node):
+            try:
+                os.unlink(os.path.join(DIR, node + ".proxy"))
+            except OSError:
+                pass
+        return self.send_json(200, {"ok": True})
+
+
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+if __name__ == "__main__":
+    if ":" in BIND:
+        Server.address_family = socket.AF_INET6
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    srv = Server((BIND, PORT), Handler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+OPREG
+  chmod 700 "$REGISTRY_SERVICE_PY" 2>/dev/null
+  OP_REGISTRY_TOKEN="$REGISTRY_TOKEN" OP_REGISTRY_DIR="$REGISTRY_DIR" \
+  OP_REGISTRY_TTL="$PROXY_TTL" OP_REGISTRY_BIND="$REGISTRY_BIND" \
+  OP_REGISTRY_PORT="$REGISTRY_PORT" \
+    python3 "$REGISTRY_SERVICE_PY" >>"$REGISTRY_LOG" 2>&1 &
+  local pid=$! i
+  echo "$pid" >"$REGISTRY_PID"
+  chmod 600 "$REGISTRY_PID" 2>/dev/null
+  for ((i = 0; i < 30; i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    REGISTRY_STARTED_PID=$pid
+    log "registry listening on $REGISTRY_BIND:$REGISTRY_PORT"
+    return 0
+  fi
+  rm -f "$REGISTRY_PID"
+  warn "registry service failed to start on $REGISTRY_BIND:$REGISTRY_PORT (see $REGISTRY_LOG)"
+  log 'registry service failed to start'
+  return 1
+}
+
+registry_service_stop() {
+  [ -n "${REGISTRY_STARTED_PID:-}" ] || return 0
+  local pid=$REGISTRY_STARTED_PID
+  REGISTRY_STARTED_PID=""
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  rm -f "$REGISTRY_PID"
+  log 'registry service stopped'
+}
+
 # ---------------------------------------------------------------- egress: exec
 # A command of your own that builds the tunnel (wireguard, ssh -D, mullvad, ...).
 # It prints the HTTP proxy URL it created, or nothing when the host route changed.
@@ -531,7 +788,8 @@ resolve_method() {
     none)  METHOD=none; PROXY_URL="" ;;
     *)     err "unknown egress: $EGRESS"; exit 2 ;;
   esac
-  log "egress=$METHOD proxy=${PROXY_URL:-direct}"
+  local shown; shown=$(redact_url "${PROXY_URL:-}")
+  log "egress=$METHOD proxy=${shown:-direct}"
 }
 
 egress_rotate() {
@@ -619,31 +877,171 @@ hunt_method() {
   return 1
 }
 
-# In auto mode, WARP gets its full rotation budget first. Only after every
-# WARP rotation has failed, fall back to Tor and try rotating on it as well.
+# ---------------------------------------------------------------- self-hosted proxy pool
+proxy_is_used() {
+  [ -s "$PROXY_USED" ] || return 1
+  awk -F'\t' -v id="$1" -v ip="$2" '$1==id || $2==ip {found=1} END{exit !found}' "$PROXY_USED" 2>/dev/null
+}
+
+proxy_mark_used() {
+  local id=$1 ip=$2 now
+  now=$(date +%s)
+  touch "$PROXY_USED" 2>/dev/null
+  chmod 600 "$PROXY_USED" 2>/dev/null
+  printf '%s\t%s\t%s\n' "$id" "$ip" "$now" >>"$PROXY_USED"
+}
+
+proxy_is_bad() {
+  [ -s "$PROXY_BAD" ] || return 1
+  local now until
+  now=$(date +%s)
+  until=$(awk -F'\t' -v id="$1" '$1==id {v=$2} END{print v}' "$PROXY_BAD" 2>/dev/null)
+  [[ $until =~ ^[0-9]+$ ]] || return 1
+  [ "$until" -gt "$now" ]
+}
+
+proxy_mark_bad() {
+  local id=$1 secs=${2:-$PROXY_BAD_TTL} now until tmp
+  now=$(date +%s); until=$((now + secs))
+  touch "$PROXY_BAD" 2>/dev/null
+  chmod 600 "$PROXY_BAD" 2>/dev/null
+  tmp="$PROXY_BAD.tmp.$$"
+  if [ -f "$PROXY_BAD" ]; then
+    awk -F'\t' -v id="$id" '$1 != id' "$PROXY_BAD" >"$tmp" 2>/dev/null || : >"$tmp"
+  else
+    : >"$tmp"
+  fi
+  printf '%s\t%s\n' "$id" "$until" >>"$tmp"
+  mv -f "$tmp" "$PROXY_BAD"
+}
+
+# Try alive, unused nodes from the local registry. Used nodes are blacklisted
+# permanently in $PROXY_USED on the main server; failed nodes cool down in
+# $PROXY_BAD. A successful node is only marked used after it passes the probe.
+hunt_proxy_pool() {
+  local old_proxy="${PROXY_URL:-}" old_method=$METHOD
+  [ -d "$REGISTRY_DIR" ] || return 1
+  local now f id ip port user pass seen age t ip2 loc blk hostport url n=0 max entry
+  local -a entries=()
+  local -A tried=()
+  local prev; prev=$(current_ip)
+  [ -n "$prev" ] && tried[$(ip_block "$prev")]=1
+  now=$(date +%s)
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    IFS=$'\t' read -r id ip port user pass seen <"$f" || continue
+    [ -n "$id" ] && [ -n "$ip" ] && [ -n "$port" ] && [ -n "$user" ] && [ -n "$pass" ] && [ -n "$seen" ] || continue
+    [[ $port =~ ^[0-9]+$ ]] && [[ $seen =~ ^[0-9]+$ ]] || continue
+    age=$((now - seen))
+    [ "$age" -le "$PROXY_TTL" ] || continue
+    proxy_is_used "$id" "$ip" && continue
+    proxy_is_bad "$id" && continue
+    entries+=("$id"$'\t'"$ip"$'\t'"$port"$'\t'"$user"$'\t'"$pass")
+  done < <(find "$REGISTRY_DIR" -maxdepth 1 -type f -name '*.proxy' -print 2>/dev/null | shuffle)
+  [ "${#entries[@]}" -gt 0 ] || return 1
+  max=${PROXY_TRIES:-$ROTATE_TRIES}
+  [ "$max" -gt 0 ] 2>/dev/null || max=$ROTATE_TRIES
+  for entry in "${entries[@]}"; do
+    [ "$n" -ge "$max" ] && break
+    IFS=$'\t' read -r id ip port user pass <<<"$entry"
+    n=$((n + 1))
+    printf '  [proxy %d/%d] trying %s (%s:%s)...\n' "$n" "$max" "$id" "$ip" "$port"
+    hostport="$ip:$port"
+    case $ip in *:*) hostport="[$ip]:$port" ;; esac
+    url="http://$user:$pass@$hostport"
+    PROXY_URL="$url"
+    t=$(trace)
+    ip2=$(printf '%s' "$t" | sed -n 's/^ip=//p' | head -n1)
+    loc=$(printf '%s' "$t" | sed -n 's/^loc=//p' | head -n1)
+    if [ -z "$ip2" ]; then
+      warn "proxy $id did not answer"
+      log "proxy rejected id=$id reason=route_down"
+      proxy_mark_bad "$id" "$PROXY_BAD_TTL"
+      continue
+    fi
+    if ! gateway_ok; then
+      warn "proxy $id failed the gateway TLS check"
+      log "proxy rejected id=$id reason=tls_broken"
+      proxy_mark_bad "$id" "$PROXY_BAD_TTL"
+      continue
+    fi
+    blk=$(ip_block "$ip2")
+    if [ -n "${tried[$blk]:-}" ]; then
+      warn "proxy $id exit $ip2 is in block $blk (already tried), skipping"
+      log "proxy rejected id=$id ip=$ip2 block=$blk reason=repeat"
+      proxy_mark_bad "$id" "$PROXY_BAD_TTL"
+      continue
+    fi
+    ok "proxy $id exit IP $ip2 (${loc:-??}) block $blk"
+    tried[$blk]=1
+    if [ "$PROBE" = 1 ]; then
+      probe_ip; case $? in
+        0) ;;
+        1) warn "proxy $id IP is already limited (block $blk), skipping"
+           log "proxy burned id=$id ip=$ip2 block=$blk"
+           proxy_mark_bad "$id" "$PROXY_BAD_TTL"
+           continue ;;
+        *) warn 'probe could not answer (not a limit): keeping the route'
+           log "proxy probe_broken id=$id ip=$ip2 block=$blk" ;;
+      esac
+    fi
+    proxy_mark_used "$id" "$ip2"
+    METHOD=proxy
+    log "rotate accepted source=proxy id=$id ip=$ip2 block=$blk"
+    export_proxy
+    return 0
+  done
+  PROXY_URL="$old_proxy"
+  METHOD=$old_method
+  export_proxy
+  return 1
+}
+
+# In auto mode the rotation order is:
+# self-hosted proxy pool -> WARP (ROTATE_TRIES) -> Tor (ROTATE_TRIES).
+# Explicit warp/tor/proxy/exec modes only use their own backend.
 hunt() {
-  [ "$METHOD" = none ] && { err 'egress is none: nothing to rotate'; return 1; }
-  local first=$METHOD
-  hunt_method && return 0
-  if [ "$EGRESS" = auto ] && [ "$first" = warp ]; then
+  if [ "$EGRESS" = auto ]; then
+    hunt_proxy_pool && return 0
+    local warp_phase=0
+    if warp_installed || warp_install; then
+      warp_detect
+      if warp_svc_up; then
+        METHOD=warp
+        warp_phase=1
+        hunt_method && return 0
+      else
+        log 'warp skipped: warp-svc is not running'
+      fi
+    fi
     tor_installed || tor_install || true
     if ! tor_installed; then
       warn 'WARP failed and Tor is unavailable (install tor or run with sudo)'
       log 'warp exhausted; tor unavailable'
       return 1
     fi
-    warn 'WARP rotations exhausted; switching to Tor'
-    log 'rotate fallback warp->tor'
+    if [ "$warp_phase" = 1 ]; then
+      warn 'WARP rotations exhausted; switching to Tor'
+      log 'rotate fallback warp->tor'
+    else
+      warn 'trying Tor'
+    fi
     PROXY_URL=""
     if tor_start; then
       METHOD=tor
-      log "egress=tor proxy=$PROXY_URL"
+      log "egress=tor proxy=$(redact_url "$PROXY_URL")"
       hunt_method && return 0
     else
       warn 'Tor did not come up'
       log 'tor did not come up'
     fi
+    return 1
   fi
+  if [ "$EGRESS" = proxy ]; then
+    hunt_proxy_pool && return 0
+  fi
+  [ "$METHOD" = none ] && { err 'egress is none: nothing to rotate'; return 1; }
+  hunt_method && return 0
   return 1
 }
 
@@ -876,7 +1274,8 @@ cmd_run() {
   fi
   say 36 "OP $OP_VERSION"
   dim "folder   $FOLDER"
-  dim "egress   $METHOD${PROXY_URL:+ ($PROXY_URL)}"
+  local shown_proxy; shown_proxy=$(redact_url "${PROXY_URL:-}")
+  dim "egress   $METHOD${shown_proxy:+ ($shown_proxy)}"
   dim "exit IP  ${ip:-unknown} $(current_loc)"
   dim "log      $LOG"
   echo
@@ -947,12 +1346,15 @@ cmd_status() {
   oc_cmd
   resolve_method
   export_proxy
-  local ip loc
+  local ip loc reg
   ip=$(current_ip); loc=$(current_loc)
+  if [ -z "${REGISTRY_TOKEN:-}" ]; then reg="off (set REGISTRY_TOKEN)"
+  elif registry_service_alive >/dev/null; then reg="running on $REGISTRY_BIND:$REGISTRY_PORT"
+  else reg="configured on port $REGISTRY_PORT (starts with ./start)"; fi
   printf 'OP %s\n' "$OP_VERSION"
   printf '  folder      %s\n' "$FOLDER"
   printf '  egress      %s\n' "$METHOD"
-  printf '  proxy       %s\n' "${PROXY_URL:-direct}"
+  printf '  proxy       %s\n' "$(redact_url "${PROXY_URL:-direct}")"
   printf '  exit IP     %s\n' "${ip:-unknown}"
   printf '  country     %s\n' "${loc:-??}"
   printf '  gateway     %s\n' "$(gateway_ok && echo reachable || echo blocked)"
@@ -961,6 +1363,8 @@ cmd_status() {
   printf '  state       %s\n' "$STATE"
   printf '  log         %s\n' "$LOG"
   printf '  rotations   %s in the last %s min\n' "$([ -f "$ROT_HIST" ] && wc -l <"$ROT_HIST" || echo 0)" "$((ROTATE_GATE_WINDOW / 60))"
+  printf '  registry    %s\n' "$reg"
+  printf '  pool        %s registered\n' "$(find "$REGISTRY_DIR" -maxdepth 1 -type f -name '*.proxy' 2>/dev/null | wc -l)"
 }
 
 cmd_rotate() {
@@ -975,6 +1379,334 @@ cmd_rotate() {
   return 1
 }
 
+# ---------------------------------------------------------------- proxy node mode
+detect_public_ip() {
+  local t
+  t=$(curl -s --noproxy '*' -m 15 "$TRACE_URL" 2>/dev/null)
+  printf '%s' "$t" | sed -n 's/^ip=//p' | head -n1
+}
+
+proxy_node_post() {
+  local path=$1 body=$2 code resp
+  resp="$STATE/registry.post"
+  code=$(curl -sS --noproxy '*' -m 15 -o "$resp" -w '%{http_code}' \
+    -X POST -H "Authorization: Bearer $REGISTRY_TOKEN" \
+    -H 'Content-Type: application/json' --data "$body" \
+    "${REGISTRY_URL%/}$path" 2>>"$LOG") || code=000
+  if [ "$code" != 200 ]; then
+    log "registry $path HTTP $code: $(head -c 200 "$resp" 2>/dev/null | tr '\n' ' ')"
+    return 1
+  fi
+  return 0
+}
+
+proxy_node_register() {
+  local body
+  body=$(printf '{"id":"%s","ip":"%s","port":%s,"user":"%s","pass":"%s"}' \
+    "$PROXY_ID" "$PROXY_PUBLIC_IP" "$PROXY_PORT" "$PROXY_USER" "$PROXY_PASS")
+  proxy_node_post /register "$body"
+}
+
+proxy_node_cleanup() {
+  trap - EXIT INT TERM
+  if [ -n "${PROXY_CHILD:-}" ] && kill -0 "$PROXY_CHILD" 2>/dev/null; then
+    kill "$PROXY_CHILD" 2>/dev/null
+    wait "$PROXY_CHILD" 2>/dev/null
+  fi
+  if [ -n "${PROXY_ID:-}" ] && [ -n "${REGISTRY_TOKEN:-}" ]; then
+    proxy_node_post /unregister "{\"id\":\"$PROXY_ID\"}" >/dev/null 2>&1 || true
+  fi
+}
+
+cmd_proxy() {
+  python3_ensure || { err 'python3 is required for ./start proxy'; return 1; }
+  [ -n "${REGISTRY_TOKEN:-}" ] || { err 'REGISTRY_TOKEN is required for ./start proxy'; return 2; }
+  [ -n "${REGISTRY_URL:-}" ] || { err 'REGISTRY_URL is required for ./start proxy'; return 2; }
+  case $PROXY_PORT in ''|*[!0-9]*) err "invalid PROXY_PORT: $PROXY_PORT"; return 2 ;; esac
+  { [ "$PROXY_PORT" -ge 1 ] && [ "$PROXY_PORT" -le 65535 ]; } || { err "invalid PROXY_PORT: $PROXY_PORT"; return 2; }
+  case $PROXY_HEARTBEAT in ''|*[!0-9]*) err "invalid PROXY_HEARTBEAT: $PROXY_HEARTBEAT"; return 2 ;; esac
+  [ "$PROXY_HEARTBEAT" -ge 1 ] || { err "invalid PROXY_HEARTBEAT: $PROXY_HEARTBEAT"; return 2; }
+  case $PROXY_TTL in ''|*[!0-9]*) err "invalid PROXY_TTL: $PROXY_TTL"; return 2 ;; esac
+  [ "$PROXY_TTL" -ge 1 ] || { err "invalid PROXY_TTL: $PROXY_TTL"; return 2; }
+
+  if [ -z "$PROXY_ID" ]; then
+    [ -s "$PROXY_ID_FILE" ] && IFS= read -r PROXY_ID <"$PROXY_ID_FILE"
+    if [ -z "$PROXY_ID" ]; then
+      PROXY_ID=$(hostname 2>/dev/null | tr -cd 'A-Za-z0-9._-' | cut -c1-32)
+      PROXY_ID="${PROXY_ID:-node}-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+      printf '%s\n' "$PROXY_ID" >"$PROXY_ID_FILE"
+      chmod 600 "$PROXY_ID_FILE" 2>/dev/null
+    fi
+  fi
+  [[ $PROXY_ID =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { err "invalid PROXY_ID: $PROXY_ID"; return 2; }
+
+  if [ -z "$PROXY_PASS" ]; then
+    [ -s "$PROXY_PASS_FILE" ] && IFS= read -r PROXY_PASS <"$PROXY_PASS_FILE"
+    if [ -z "$PROXY_PASS" ]; then
+      PROXY_PASS=$(python3 -c 'import secrets,string; a=string.ascii_letters+string.digits; print("".join(secrets.choice(a) for _ in range(24)))')
+      printf '%s\n' "$PROXY_PASS" >"$PROXY_PASS_FILE"
+      chmod 600 "$PROXY_PASS_FILE" 2>/dev/null
+    fi
+  fi
+  [[ $PROXY_USER =~ ^[A-Za-z0-9._~+,-]{1,128}$ ]] || { err "invalid PROXY_USER (use letters, digits, . _ ~ + , -)"; return 2; }
+  [[ $PROXY_PASS =~ ^[A-Za-z0-9._~+,-]{1,128}$ ]] || { err "invalid PROXY_PASS (use letters, digits, . _ ~ + , -)"; return 2; }
+
+  local ip_fixed=0
+  if [ -n "${PROXY_PUBLIC_IP:-}" ]; then
+    ip_fixed=1
+  else
+    PROXY_PUBLIC_IP=$(detect_public_ip)
+  fi
+  if [ -z "$PROXY_PUBLIC_IP" ]; then
+    err 'could not determine the public IP (set PROXY_PUBLIC_IP=...)'
+    return 1
+  fi
+
+  port_open "$PROXY_PORT" && { err "port $PROXY_PORT is already in use"; return 1; }
+  cat >"$PROXY_SERVICE_PY" <<'OPPROXY'
+#!/usr/bin/env python3
+import base64, hmac, os, socket, socketserver, threading, urllib.parse
+
+BIND = os.environ.get("OP_PROXY_BIND", "0.0.0.0")
+PORT = int(os.environ.get("OP_PROXY_PORT", "8888"))
+USER = os.environ.get("OP_PROXY_USER", "op")
+PASSWORD = os.environ.get("OP_PROXY_PASS", "")
+EXPECTED = (USER + ":" + PASSWORD).encode()
+
+
+def read_head(sock):
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(4096)
+        if not chunk:
+            return None, None, None
+        data += chunk
+        if len(data) > 65536:
+            return None, None, None
+    head, rest = data.split(b"\r\n\r\n", 1)
+    lines = head.split(b"\r\n")
+    first = lines[0].decode("latin1", "replace")
+    headers = []
+    for line in lines[1:]:
+        if b":" not in line:
+            continue
+        k, v = line.split(b":", 1)
+        headers.append((k.decode("latin1").strip(), v.decode("latin1").strip()))
+    return first, headers, rest
+
+
+def authorized(headers):
+    for k, v in headers:
+        if k.lower() != "proxy-authorization":
+            continue
+        bits = v.split(None, 1)
+        if len(bits) != 2 or bits[0].lower() != "basic":
+            return False
+        try:
+            raw = base64.b64decode(bits[1].strip())
+        except Exception:
+            return False
+        return hmac.compare_digest(raw, EXPECTED)
+    return False
+
+
+def reply(sock, code, reason, extra=""):
+    body = (reason + "\n").encode()
+    msg = ("HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n%sConnection: close\r\n\r\n"
+           % (code, reason, len(body), extra)).encode("latin1") + body
+    try:
+        sock.sendall(msg)
+    except Exception:
+        pass
+
+
+def pump(src, dst):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except Exception:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+
+
+def splice(a, b):
+    t = threading.Thread(target=pump, args=(b, a), daemon=True)
+    t.start()
+    pump(a, b)
+    t.join()
+
+
+def parse_hostport(text, default_port=None):
+    if text.startswith("["):
+        host, rest = text[1:].split("]", 1)
+        port = int(rest[1:]) if rest.startswith(":") else default_port
+    elif text.count(":") == 1:
+        host, p = text.rsplit(":", 1)
+        port = int(p)
+    else:
+        host, port = text, default_port
+    if host is None or port is None or not (1 <= int(port) <= 65535):
+        raise ValueError("bad host:port")
+    return host, int(port)
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            self.request.settimeout(20)
+            first, headers, rest = read_head(self.request)
+            if not first:
+                return
+            if not authorized(headers):
+                reply(self.request, 407, "Proxy Authentication Required",
+                      'Proxy-Authenticate: Basic realm="OP"\r\n')
+                return
+            parts = first.split()
+            if len(parts) != 3:
+                reply(self.request, 400, "Bad Request")
+                return
+            method, target, version = parts
+            if method.upper() == "CONNECT":
+                host, port = parse_hostport(target)
+                try:
+                    upstream = socket.create_connection((host, port), timeout=20)
+                except Exception:
+                    reply(self.request, 502, "Bad Gateway")
+                    return
+                try:
+                    self.request.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    self.request.settimeout(None)
+                    upstream.settimeout(None)
+                    splice(self.request, upstream)
+                finally:
+                    try:
+                        upstream.close()
+                    except Exception:
+                        pass
+                return
+
+            u = urllib.parse.urlsplit(target)
+            if not u.hostname or (u.scheme or "http").lower() != "http":
+                reply(self.request, 400, "Bad Request")
+                return
+            host = u.hostname
+            port = u.port or 80
+            try:
+                upstream = socket.create_connection((host, port), timeout=20)
+            except Exception:
+                reply(self.request, 502, "Bad Gateway")
+                return
+            try:
+                path = urllib.parse.urlunsplit(("", "", u.path or "/", u.query, ""))
+                lines = ["%s %s %s" % (method, path, version)]
+                has_host = False
+                for k, v in headers:
+                    lk = k.lower()
+                    if lk in ("proxy-authorization", "proxy-connection", "connection"):
+                        continue
+                    if lk == "host":
+                        has_host = True
+                    lines.append("%s: %s" % (k, v))
+                if not has_host:
+                    lines.append("Host: %s" % (host if port == 80 else "%s:%d" % (host, port)))
+                lines.append("Connection: close")
+                payload = ("\r\n".join(lines) + "\r\n\r\n").encode("latin1")
+                if rest:
+                    payload += rest
+                upstream.sendall(payload)
+                self.request.settimeout(None)
+                upstream.settimeout(None)
+                splice(self.request, upstream)
+            finally:
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+if __name__ == "__main__":
+    if ":" in BIND:
+        Server.address_family = socket.AF_INET6
+    srv = Server((BIND, PORT), Handler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+OPPROXY
+  chmod 700 "$PROXY_SERVICE_PY" 2>/dev/null
+  : >"$PROXY_LOG"
+  chmod 600 "$PROXY_LOG" 2>/dev/null
+
+  PROXY_CHILD=""
+  trap proxy_node_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  say 36 'OP proxy node'
+  printf '  id         %s\n' "$PROXY_ID"
+  printf '  listen     %s:%s\n' "$PROXY_BIND" "$PROXY_PORT"
+  printf '  public     %s:%s\n' "$PROXY_PUBLIC_IP" "$PROXY_PORT"
+  printf '  auth       %s:***\n' "$PROXY_USER"
+  printf '  registry   %s\n' "$REGISTRY_URL"
+  echo
+
+  OP_PROXY_BIND="$PROXY_BIND" OP_PROXY_PORT="$PROXY_PORT" \
+  OP_PROXY_USER="$PROXY_USER" OP_PROXY_PASS="$PROXY_PASS" \
+    python3 "$PROXY_SERVICE_PY" >>"$PROXY_LOG" 2>&1 &
+  PROXY_CHILD=$!
+  local i
+  for ((i = 0; i < 30; i++)); do
+    kill -0 "$PROXY_CHILD" 2>/dev/null || break
+    sleep 0.1
+  done
+  if ! kill -0 "$PROXY_CHILD" 2>/dev/null; then
+    err "proxy server failed to start (see $PROXY_LOG)"
+    tail -n 5 "$PROXY_LOG" 2>/dev/null | sed 's/^/  /'
+    return 1
+  fi
+
+  local ticks=0 reg_ok=0 cur
+  while kill -0 "$PROXY_CHILD" 2>/dev/null; do
+    if [ "$ip_fixed" = 0 ] && [ $((ticks % 10)) -eq 0 ]; then
+      cur=$(detect_public_ip)
+      [ -n "$cur" ] && PROXY_PUBLIC_IP=$cur
+    fi
+    if proxy_node_register; then
+      if [ "$reg_ok" = 0 ]; then
+        ok "registered $PROXY_ID at $PROXY_PUBLIC_IP:$PROXY_PORT"
+        reg_ok=1
+      fi
+    else
+      if [ "$reg_ok" = 0 ]; then warn 'registry registration failed; will retry'; fi
+      log 'registry registration failed'
+    fi
+    ticks=$((ticks + 1))
+    for ((i = 0; i < PROXY_HEARTBEAT; i++)); do
+      kill -0 "$PROXY_CHILD" 2>/dev/null || break
+      sleep 1
+    done
+  done
+  local rc=0
+  wait "$PROXY_CHILD"; rc=$?
+  err "proxy server exited unexpectedly (rc=$rc)"
+  log "proxy server exited rc=$rc"
+  return 1
+}
+
 usage() {
   cat <<EOF
 OP $OP_VERSION - OpenCode that does not stop when the free tier does.
@@ -982,6 +1714,7 @@ OP $OP_VERSION - OpenCode that does not stop when the free tier does.
   ./start [options]          run the chat in this folder
   ./start status             route, exit IP, paths
   ./start rotate             new exit IP, verified
+  ./start proxy              run as a self-hosted proxy node (no chat/TUI)
   ./start test               offline self-test of the whole loop
 
 options
@@ -995,16 +1728,26 @@ config: $CONFIG   (an environment variable wins over the file)
   AUTO_INSTALL=1 installs missing WARP, Tor and OpenCode CLI (npm) when possible
   EGRESS=auto        AUTO_INSTALL=1     OC=opencode      FOLDER=...
   PROXY_LIST=...     ROTATE_TRIES=8     PROBE=1          ASK=0
+  REGISTRY_TOKEN=... REGISTRY_URL=https://op.nahidwin701.workers.dev
+  REGISTRY_PORT=8080 REGISTRY_BIND=0.0.0.0   PROXY_TRIES=8
+  PROXY_PORT=8888    PROXY_USER=op      PROXY_HEARTBEAT=30    PROXY_TTL=120
   WARP_PORT=40000    TOR_SOCKS=9050     RESUME_MODE=continue   RESUME_MSG=Continue
   PAT_ROTATE=...     PAT_ASK=...        PAT_NOOP=...     ASK_COOLDOWN=600
   ROTATE_GATE_MAX=5  ROTATE_GATE_WINDOW=1800            LOG_MAX_KB=1024
 
 egress
+  rotation order in auto mode: self-hosted proxy pool -> WARP -> Tor
   warp    cloudflare WARP through warp-cli (rotates by re-registering)
   tor     tor HTTP tunnel (rotates by restarting the circuit)
-  proxy   http proxies from PROXY_LIST, any text with ip:port in it
+  proxy   self-hosted pool, then PROXY_LIST text with ip:port candidates
   exec    your own EGRESS_CMD that builds the tunnel and prints its proxy url
   none    plain route, no rotation
+
+proxy node
+  ./start proxy uses the built-in REGISTRY_TOKEN by default; registers through
+  REGISTRY_URL and serves an authenticated HTTP proxy on PROXY_PORT. Used nodes
+  are remembered forever in the main OP state, never on nodes or the Worker.
+  Override REGISTRY_TOKEN on main and all nodes for a private pool.
 EOF
 }
 
@@ -1079,7 +1822,8 @@ EOS
 main() {
   local cmd=run
   case ${1:-} in
-    status|rotate|test|help|-h|--help) cmd=$1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    status|rotate|test|proxy|help) cmd=$1; shift ;;
     -*) ;;
     "") ;;
     *) cmd=$1; shift ;;
@@ -1117,7 +1861,12 @@ main() {
   fi
 
   case $cmd in
-    run)    opencode_install; cmd_run ;;
+    proxy)  cmd_proxy; exit $? ;;
+    run)
+      opencode_install
+      registry_service_start || true
+      trap registry_service_stop EXIT
+      cmd_run ;;
     status) opencode_install; cmd_status ;;
     rotate) opencode_install; cmd_rotate; exit $? ;;
     *) err "unknown command: $cmd"; usage; exit 2 ;;

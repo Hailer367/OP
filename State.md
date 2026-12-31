@@ -10,10 +10,10 @@ commit.
 |---|---|
 | version | `0.4.4` (`OP_VERSION` at the top of `start`) |
 | repo | https://github.com/Hailer367/OP, branch `main`, public |
-| size | one bash file, ~1130 lines / ~46 KB, plus docs |
-| runtime | bash 4.3+, `curl`, `opencode`. No daemon, no build, no package of its own |
+| size | one bash file `start`, ~1870 lines / ~70 KB, plus docs and stateless `worker.js` |
+| runtime | bash 4.3+, `curl`, `opencode`; Python 3 only for registry/node (auto-installed on demand) |
 | platform | Linux only |
-| state | `~/.local/state/op` (`op.log`, `oc.pid`, `limit.flag`, `rotations`, `ask.last`, `auth.json`) |
+| state | `~/.local/state/op` (`op.log`, `oc.pid`, `limit.flag`, `rotations`, `ask.last`, `auth.json`, `registry/`, `registry.pid`, `registry.log`, `registry_service.py`, `proxy.id`, `proxy.pass`, `proxy.log`, `proxy_server.py`, `proxies.used`, `proxies.bad`) |
 | config | `~/.config/op/config`, patterns in `~/.config/op/patterns.conf` |
 
 Verified end to end in a Linux sandbox with real Cloudflare WARP
@@ -32,19 +32,27 @@ stated in the README. Do not promise otherwise.
 
 ## Control flow
 
-`main` → `cmd_run` (`./start`), `cmd_status`, `cmd_rotate`, `self_test`.
+`main` → `cmd_run` (`./start`), `cmd_status`, `cmd_rotate`, `cmd_proxy`
+(`./start proxy`), `self_test`.
 
 1. **Parse args**, then `load_config` (file), `load_patterns`, `init_state`
    (creates dirs, truncates `op.log` past `LOG_MAX_KB`).
-   Then `opencode_install` runs for `run`/`status`/`rotate`: if OpenCode is
-   missing it installs the npm package `@opencode/cli` (v2; the old
-   `opencode-ai` package is v1), installing Node.js + npm first when needed.
-2. **`resolve_method`** brings up egress in this order for `auto`:
+   `-h`/`--help` is answered before command dispatch. `cmd_proxy` exits without
+   loading OpenCode or starting the chat.
+   `opencode_install` runs for `run`/`status`/`rotate`: if OpenCode is missing
+   it installs the npm package `@opencode/cli` (v2; the old `opencode-ai`
+   package is v1), installing Node.js + npm first when needed.
+   For `run`, `registry_service_start` starts the main registry listener before
+   `cmd_run` (token has a built-in default, so this runs out of the box); an
+   EXIT trap stops it only if this process started it.
+2. **`resolve_method`** brings up initial egress in this order for `auto`:
    WARP (install if missing) → TOR (install if missing) → proxy list → otherwise
    plain route. `warp`, `tor`, `proxy`, `exec`, `none` force one method.
    Tor is installed even when WARP comes up, so fallback is ready at limit time.
-   During rotation in `auto`, `hunt` gives WARP its full `ROTATE_TRIES` budget
-   and only then falls back to Tor, which gets its own `ROTATE_TRIES` budget.
+   During rotation in `auto`, `hunt` now runs the **self-hosted proxy pool
+   first**, then WARP with its full `ROTATE_TRIES` budget, then Tor with its own
+   `ROTATE_TRIES` budget. Explicit modes use only their own backend (`proxy`
+   tries the pool first and falls back to `PROXY_LIST`).
 3. **Header**: egress, proxy URL, exit IP, log path. Warns if there is no
    terminal to draw on.
 4. **Loop**, once per chat launch:
@@ -104,7 +112,7 @@ was the rotation that resumed into nothing.
 |---|---|---|
 | `warp` | disconnect → delete registration → new registration → proxy mode → connect | exit IP is IPv6 here; each rotation is a new Cloudflare registration, so it cannot be hammered |
 | `tor` | restart tor (new circuit) | needs only `tor`; uses its HTTPTunnelPort (`TOR_SOCKS`, `TOR_HTTP`), saved in state and auto-incremented when occupied |
-| `proxy` | next `ip:port` from `PROXY_LIST` (URL or file) | free lists are unreliable |
+| `proxy` | self-hosted pool first (registered `./start proxy` nodes), then next `ip:port` from `PROXY_LIST` (URL or file) | used pool nodes are blacklisted forever on main only; free lists are unreliable |
 | `exec` | runs `EGRESS_CMD` again; it prints the proxy URL | generic escape hatch, also used by tests |
 | `none` | cannot rotate | `hunt` fails, OP stops with a clear message |
 
@@ -118,6 +126,47 @@ WARP specifics that matter:
   `set-mode`/`set-proxy-port`; `--accept-tos` is detected, not assumed.
 - A route is accepted only when the proxy answers **and** the trace says
   `warp=on|plus`. A proxy that answers is not proof that WARP carries it.
+
+## Self-hosted proxy pool
+
+Nodes run `./start proxy`; the main server rotates through them before WARP/Tor.
+
+- **Node** (`cmd_proxy`): generates and persists `proxy.id`/`proxy.pass` (mode
+  600), discovers public IP via trace (override `PROXY_PUBLIC_IP`), writes a
+  Python `ThreadingTCPServer` HTTP proxy (`PROXY_BIND:PROXY_PORT`) that requires
+  HTTP Basic `Proxy-Authorization` on every request (407 otherwise) and supports
+  both plain HTTP and CONNECT. It registers through `REGISTRY_URL` with
+  `Authorization: Bearer REGISTRY_TOKEN` on startup, heartbeats every
+  `PROXY_HEARTBEAT` seconds, re-detects IP every 10 heartbeats unless fixed, and
+  POSTs `/unregister` from its EXIT/INT/TERM cleanup.
+- **Worker** (`worker.js`, deployed at `https://op.nahidwin701.workers.dev`):
+  stateless relay only. No KV/D1/cache. Accepts POST `/register` and
+  `/unregister`, checks only shape of `Authorization: Bearer ...` and body size
+  (1..4096 bytes), forwards to its `UPSTREAM` constant, and returns the main
+  server's response. Main validates the token and owns all state.
+- **Main registry listener** (`registry_service_start`): Python HTTP server on
+  `REGISTRY_BIND:REGISTRY_PORT` (default `0.0.0.0:8080`), started by `./start`
+  for `run` and only when `REGISTRY_TOKEN` is non-empty. Validates bearer token
+  in constant time, validates node id/IP/port/credential characters, atomically
+  writes `registry/<id>.proxy` mode 600 (dir 700) with fields
+  `id,ip,port,user,pass,seen`. `/unregister` deletes the entry. Entries older
+  than `PROXY_TTL` are ignored by the pool and cleaned on requests. Port 8080
+  (supported by Workers outbound fetch) is the default rather than 8787.
+- **Pool selection** (`hunt_proxy_pool`): reads `registry/*.proxy` freshly on
+  every rotation (so nodes added mid-session work), filters TTL, `proxies.used`
+  (forever blacklist by node id or exit IP, main state only) and `proxies.bad`
+  (temporary cooldown). Shuffles candidates, tries up to `PROXY_TRIES`, checks
+  trace, gateway TLS, new egress block, then the normal `probe_ip`; successful
+  route is exported and appended to `proxies.used`, failures go to `proxies.bad`.
+- **Security/ops**: node proxy credentials stay auto-generated and out of git;
+  the default registry token is intentionally built into `start` for zero-config
+  clones, so it is public (override `REGISTRY_TOKEN` on main and every node for a
+  private pool). Config should be mode 600. Proxy credentials are only allowed
+  URL-safe chars (`A-Za-z0-9._~+,-`) so
+  they can be embedded in `http://user:pass@host:port` without escaping.
+  `status` and logs redact URL userinfo. The node advertises its detected public
+  IP and listen port; firewall/NAT must forward that port. If main is behind NAT
+  or needs TLS, Worker `UPSTREAM` can point at a Cloudflare Tunnel/reverse proxy.
 
 ## Limits
 
@@ -166,7 +215,13 @@ wins** (`RESUME_MODE=last ./start` works even with a config file). Keys in
 | `AUTO_INSTALL` | `1` | install missing WARP, Tor and OpenCode (`@opencode/cli` via npm) if possible |
 | `FOLDER` | `$PWD` | chat folder |
 | `OC` | `opencode` | binary or wrapper |
-| `PROXY_LIST`, `PROXY_TRY_MAX`, `PROXY_TIMEOUT` | empty, 40, 8 | proxy backend |
+| `PROXY_LIST`, `PROXY_TRY_MAX`, `PROXY_TIMEOUT` | empty, 40, 8 | fallback proxy list backend |
+| `REGISTRY_TOKEN`, `REGISTRY_URL` | built-in `op-pool-...` default, `https://op.nahidwin701.workers.dev` | shared pool token and Worker relay URL; override token on main + all nodes for privacy (default is public in repo) |
+| `REGISTRY_PORT`, `REGISTRY_BIND` | 8080, `0.0.0.0` | main registry listener (must match Worker `UPSTREAM`) |
+| `PROXY_TRIES` | `ROTATE_TRIES` | self-hosted nodes tried per limit |
+| `PROXY_PORT`, `PROXY_BIND`, `PROXY_USER`, `PROXY_PASS` | 8888, `0.0.0.0`, `op`, generated | `./start proxy` listener and Basic auth |
+| `PROXY_ID`, `PROXY_PUBLIC_IP` | generated, detected | node identity and advertised IP overrides |
+| `PROXY_HEARTBEAT`, `PROXY_TTL`, `PROXY_BAD_TTL` | 30, 120, 1800 | node heartbeat, entry expiry, failed-node cooldown |
 | `WARP_PORT`, `WARP_WAIT` | 40000, 15 | WARP proxy port and connect wait |
 | `TOR_SOCKS`, `TOR_HTTP`, `TOR_WAIT` | 9050, 8118, 45 | TOR backend |
 | `EGRESS_CMD` | empty | `exec` backend; prints a proxy URL |
@@ -235,6 +290,18 @@ launch tty0=y args=--standalone --continue --auto --prompt Continue
 If the third line is missing, or `--prompt` is missing, OP is again waiting on a
 process instead of putting the chat back on screen.
 
+**5. Proxy pool checks** — these were run offline with throwaway state and local
+servers (not part of `./start test`):
+- node mode against a mock registry: verifies `/register` bearer body, 407
+  without/wrong Basic auth, origin fetch with valid auth, `/unregister` on TERM;
+- main registry via `./start` + fake OC: verifies 401 bad token, 400 invalid
+  entry, 200 register/unregister, mode 600 entry file, atomic fields, cleanup;
+- `hunt_proxy_pool` with fake trace: verifies selection, `proxies.used` forever
+  (same id not reused even after re-register), `proxies.bad` cooldown, and
+  rotation order `pool -> WARP -> Tor` with overridden backends;
+- `worker.js` imported under Node with mocked `fetch`: health, 404/405/401/400,
+  request forwarding to `UPSTREAM`, and 502 on upstream failure.
+
 **Live check of the real route:** `./start status`, then `./start rotate` and
 confirm a genuinely different exit IP.
 
@@ -259,6 +326,10 @@ confirm a genuinely different exit IP.
 | Tor never came up: privoxy `can't open configuration file ... Permission denied` | Ubuntu's privoxy AppArmor profile only allows files under `/etc/privoxy`; the generated state-dir config was denied | use Tor's own `HTTPTunnelPort` instead of privoxy |
 | `auto` stopped after WARP ran out of rotations | `hunt` only retried the current backend | after WARP's full `ROTATE_TRIES` budget fails, start Tor and give it its own `ROTATE_TRIES` budget |
 | auto-install pulled OpenCode v1 | the older npm package is `opencode-ai` | install `@opencode/cli`, the OpenCode v2 npm package (postinstall picks the native binary) |
+| `./start --help` / `-h` printed `unknown command` | first-arg dispatch captured `--help` as `cmd` and only `help` was handled later | handle `-h|--help` in the first-arg `case` before command dispatch |
+| proxy credentials appeared in status/log output | URL `http://user:pass@host` printed directly | `redact_url` masks userinfo in status/header/log lines |
+| Worker could not reach registry on 8787 | Cloudflare Worker outbound fetch supports 8080/8443-style ports, not arbitrary 8787 | registry defaults to 8080 and `UPSTREAM` includes the port |
+| self-hosted pool entries mixed into main state | none | Worker is stateless; registry dir, used list and bad list are all local to main OP |
 
 ## Known limitations
 
@@ -290,6 +361,16 @@ confirm a genuinely different exit IP.
   the next egress and says so once.
 - Auto-install for `opencode` only applies to the default `OC=opencode`; a
   custom `OC=` binary/path is never installed or replaced.
+- The main registry listener only runs while `./start` is running on the main
+  server; nodes keep retrying registration if it is down. Main needs a public
+  address (or tunnel) reachable from the Cloudflare Worker, and each node needs
+  its proxy port reachable from main. Plain HTTP proxy traffic is not encrypted;
+  use a trusted network/tunnel or firewall rules.
+- A used proxy is blacklisted forever by node id and exit IP in `proxies.used` on
+  the main server. Re-registering the same node does not bring it back; clearing
+  the file intentionally resets the pool.
+- Python 3 (auto-installed with root) is required for the registry listener and
+  `./start proxy`; the rest of OP still runs without it.
 - Desktop-app mode, themes, menus and language files from the original project
   are deliberately not ported.
 
@@ -301,15 +382,18 @@ confirm a genuinely different exit IP.
    matches, with a time budget.
 3. Burn accounting — stop after N IPs the probe rejects (`IP_FIND_MAX`).
 4. Other-window detection — close or warn about an OpenCode started outside OP.
-5. Warm proxy pool — prefetch tested proxies so rotation is instant (proxy method
-   only; WARP cannot be pre-registered).
+5. Proxy pool admin — list live nodes, revoke/delete a used node, prune dead
+   registry entries and optionally clear `proxies.used` on main only.
 6. `./start watch` — rotate for any `opencode` process, not just one OP started.
    Riskiest: it touches logs and processes it did not start.
 
 ## Working on it
 
-- Keep it one file with no new dependencies. `bash -n` is a syntax check, not a
-  test: run `./start test` and the behaviour checks as well.
+- Keep it one file with no new dependencies. The only runtime addition is
+  generated Python 3 services for the optional proxy registry/node; do not add
+  a shell dependency for them. `bash -n` is a syntax check, not a test: run
+  `./start test` and the behaviour/proxy checks as well. Keep `worker.js`
+  stateless (no KV/D1) and keep all proxy state on the main OP server.
 - Adding a config key: default line at the top of `start`, `config.example`,
   `README.md`, the table above, and `./start --help` if it is user-facing.
 - Anything that reads a log or a pid must be safe to run twice.

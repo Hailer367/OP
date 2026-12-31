@@ -34,6 +34,7 @@ root OP says so once and keeps working on whatever egress is available.
 ./start status          # route, exit IP, paths
 ./start rotate          # new exit IP, verified
 ./start proxy           # run as a self-hosted proxy node (no chat/TUI)
+./start flare           # registry listener + Cloudflare Tunnel for the Worker
 ./start test            # offline self-test of the whole loop
 ./start --help
 ```
@@ -103,13 +104,38 @@ Generate one with:
 python3 -c 'import secrets; print(secrets.token_hex(24))'
 ```
 
-`./start` starts the registry listener alongside the chat and stops it when OP
-exits. Make `REGISTRY_PORT` reachable by the Worker:
+If the main server has no public inbound port, run the built-in Cloudflare
+Tunnel helper in one terminal:
+
+```bash
+./start flare
+```
+
+It starts the registry listener (if it is not already running), keeps a
+`cloudflared` quick tunnel open to it, and prints a copy-ready line:
+
+```js
+const UPSTREAM = "https://something-something.trycloudflare.com";
+```
+
+Copy that line into `worker.js`, deploy the Worker, and leave `./start flare`
+running. In another terminal run `./start` normally: it sees the already-running
+registry listener and shuts it down only if it started it itself. The quick
+tunnel URL changes every time `./start flare` starts, so update the Worker each
+time. `cloudflared` is downloaded into `~/.local/state/op/bin` on first use when
+missing (`CLOUDFLARED=` overrides the binary, `FLARE_WAIT=45` controls how long
+to wait for the URL). Ctrl+C closes the tunnel and stops the registry listener
+only if `flare` started it.
+
+Alternatively, make `REGISTRY_PORT` reachable directly:
 
 - public host: allow inbound TCP 8080 and use `http://MAIN_HOST:8080`, or
-- Cloudflare Tunnel / TLS reverse proxy: point the tunnel at
-  `http://127.0.0.1:8080` (set `REGISTRY_BIND=127.0.0.1`) and give the Worker
-  the `https://...` address.
+- your own Cloudflare Tunnel / TLS reverse proxy pointed at
+  `http://127.0.0.1:8080` (set `REGISTRY_BIND=127.0.0.1` if desired) and give
+  the Worker that `https://...` address.
+
+`./start` also starts the registry listener alongside the chat when no `flare`
+is already providing it, and stops it when OP exits.
 
 ### 2. Cloudflare Worker
 
@@ -117,7 +143,7 @@ Create the Worker at `https://op.nahidwin701.workers.dev`, paste the contents of
 [`worker.js`](worker.js), and replace the first constant:
 
 ```js
-const UPSTREAM = "http://MAIN_HOST:8080";  // or https://your-tunnel
+const UPSTREAM = "http://MAIN_HOST:8080";  // or the URL printed by ./start flare
 ```
 
 Deploy it. No KV/D1 bindings or environment variables are needed. The token is
@@ -297,6 +323,7 @@ PROXY_LIST=
 REGISTRY_TOKEN=       # shared pool token (built-in default; override on main + nodes)
 REGISTRY_URL=https://op.nahidwin701.workers.dev
 REGISTRY_PORT=8080    # main registry listener (Worker UPSTREAM port)
+CLOUDFLARED=cloudflared  FLARE_WAIT=45  # ./start flare tunnel helper
 PROXY_TRIES=8         # self-hosted proxies tried per limit (default: ROTATE_TRIES)
 PROXY_PORT=8888       # ./start proxy listen/advertised port
 PROXY_HEARTBEAT=30

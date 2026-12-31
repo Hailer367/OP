@@ -67,6 +67,12 @@ REGISTRY_URL=https://op.nahidwin701.workers.dev
 REGISTRY_PORT=8080
 REGISTRY_BIND=0.0.0.0
 
+# ./start flare: keep a Cloudflare quick tunnel open to the registry listener
+# and print the public URL for worker.js UPSTREAM. cloudflared is downloaded
+# into the OP state dir on first use when missing.
+CLOUDFLARED=cloudflared
+FLARE_WAIT=45
+
 # Proxy node settings used by ./start proxy
 PROXY_ID=
 PROXY_PORT=8888

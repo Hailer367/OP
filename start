@@ -49,6 +49,8 @@ DEFAULT_REGISTRY_TOKEN=op-pool-8515abed2fcc0edd38564516e4719ebd
 REGISTRY_TOKEN=${REGISTRY_TOKEN:-$DEFAULT_REGISTRY_TOKEN} # shared pool token (override on main + nodes)
 REGISTRY_PORT=${REGISTRY_PORT:-8080}    # main registry listen port (Worker forwards here)
 REGISTRY_BIND=${REGISTRY_BIND:-0.0.0.0} # main registry listen address
+CLOUDFLARED=${CLOUDFLARED:-cloudflared} # cloudflared binary for ./start flare
+FLARE_WAIT=${FLARE_WAIT:-45}             # seconds ./start flare waits for a tunnel URL
 WARP_PORT=${WARP_PORT:-40000}           # warp-cli proxy port
 WARP_WAIT=${WARP_WAIT:-15}              # seconds to wait for WARP to connect
 TOR_SOCKS=${TOR_SOCKS:-9050}
@@ -97,6 +99,7 @@ REGISTRY_DIR=${REGISTRY_DIR:-$STATE/registry}
 REGISTRY_PID=${REGISTRY_PID:-$STATE/registry.pid}
 REGISTRY_LOG=${REGISTRY_LOG:-$STATE/registry.log}
 REGISTRY_SERVICE_PY=${REGISTRY_SERVICE_PY:-$STATE/registry_service.py}
+FLARE_LOG=${FLARE_LOG:-$STATE/flare.log}
 PROXY_USED=${PROXY_USED:-$STATE/proxies.used}
 PROXY_BAD=${PROXY_BAD:-$STATE/proxies.bad}
 PROXY_ID_FILE=${PROXY_ID_FILE:-$STATE/proxy.id}
@@ -104,6 +107,7 @@ PROXY_PASS_FILE=${PROXY_PASS_FILE:-$STATE/proxy.pass}
 PROXY_LOG=${PROXY_LOG:-$STATE/proxy.log}
 PROXY_SERVICE_PY=${PROXY_SERVICE_PY:-$STATE/proxy_server.py}
 REGISTRY_STARTED_PID=""
+FLARE_CHILD=""
 
 RESERVED=" STATE LOG CONFIG OC_PID LIMIT_FLAG ROT_HIST OC_LOG_DIR SELF SELF_DIR METHOD PROXY_URL OC_CMD REGISTRY_STARTED_PID DEFAULT_REGISTRY_TOKEN "
 
@@ -753,6 +757,147 @@ registry_service_stop() {
   wait "$pid" 2>/dev/null
   rm -f "$REGISTRY_PID"
   log 'registry service stopped'
+}
+
+# ---------------------------------------------------------------- cloudflare tunnel (flare)
+# cloudflared quick tunnels need no account; the public hostname changes each
+# start, so ./start flare prints the exact worker.js UPSTREAM line to paste.
+cloudflared_ensure() {
+  local cmd=$CLOUDFLARED arch url tmp
+  case $cmd in
+    */*) [ -x "$cmd" ] && return 0 ;;
+    *) have "$cmd" && return 0 ;;
+  esac
+  [ "$cmd" = cloudflared ] || { warn "cloudflared not found: $cmd"; log "cloudflared not found: $cmd"; return 1; }
+  if [ "${AUTO_INSTALL:-1}" != 1 ]; then
+    warn 'cloudflared is not installed (AUTO_INSTALL=0)'
+    log 'cloudflared missing, auto-install off'
+    return 1
+  fi
+  case $(uname -s 2>/dev/null) in
+    Linux) ;;
+    *) warn "cloudflared auto-install supports Linux only"; log "cloudflared install unsupported OS: $(uname -s 2>/dev/null)"; return 1 ;;
+  esac
+  case $(uname -m 2>/dev/null) in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    armv7l|armv6l) arch=arm ;;
+    i386|i686) arch=386 ;;
+    *) warn "cloudflared auto-install does not know architecture: $(uname -m 2>/dev/null)"; log "cloudflared install unsupported arch"; return 1 ;;
+  esac
+  say 36 '  installing cloudflared (one time)'
+  mkdir -p "$STATE/bin" 2>/dev/null || return 1
+  url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$arch"
+  tmp="$STATE/bin/.cloudflared.$$"
+  if curl -fsSL --connect-timeout 15 -m 120 "$url" -o "$tmp" >>"$LOG" 2>&1 \
+     && chmod 755 "$tmp" 2>/dev/null && mv -f "$tmp" "$STATE/bin/cloudflared" 2>/dev/null; then
+    CLOUDFLARED="$STATE/bin/cloudflared"
+    ok "cloudflared installed ($CLOUDFLARED)"
+    return 0
+  fi
+  rm -f "$tmp"
+  warn 'could not download cloudflared automatically'
+  log "cloudflared download failed: $url"
+  return 1
+}
+
+registry_local_url() {
+  local host=${REGISTRY_BIND:-127.0.0.1}
+  case $host in ''|0.0.0.0|::|'[::]') host=127.0.0.1 ;; esac
+  case $host in
+    \[*) ;;
+    *:*) host="[$host]" ;;
+  esac
+  printf 'http://%s:%s' "$host" "$REGISTRY_PORT"
+}
+
+flare_cleanup() {
+  trap - EXIT INT TERM
+  if [ -n "${FLARE_CHILD:-}" ] && kill -0 "$FLARE_CHILD" 2>/dev/null; then
+    kill "$FLARE_CHILD" 2>/dev/null
+    wait "$FLARE_CHILD" 2>/dev/null
+  fi
+  FLARE_CHILD=""
+  registry_service_stop
+}
+
+cmd_flare() {
+  [ -n "${REGISTRY_TOKEN:-}" ] || { err 'REGISTRY_TOKEN is required for ./start flare'; return 2; }
+  case $REGISTRY_PORT in ''|*[!0-9]*) err "invalid REGISTRY_PORT: $REGISTRY_PORT"; return 2 ;; esac
+  { [ "$REGISTRY_PORT" -ge 1 ] && [ "$REGISTRY_PORT" -le 65535 ]; } || { err "invalid REGISTRY_PORT: $REGISTRY_PORT"; return 2; }
+  case $FLARE_WAIT in ''|*[!0-9]*) err "invalid FLARE_WAIT: $FLARE_WAIT"; return 2 ;; esac
+  [ "$FLARE_WAIT" -ge 1 ] || { err "invalid FLARE_WAIT: $FLARE_WAIT"; return 2; }
+  python3_ensure || { err 'python3 is required for ./start flare'; return 1; }
+  cloudflared_ensure || return 1
+
+  local target url code i rc
+  if ! registry_service_alive >/dev/null; then
+    registry_service_start || { err 'registry service failed to start'; tail -n 5 "$REGISTRY_LOG" 2>/dev/null | sed 's/^/  /'; return 1; }
+  fi
+  target=$(registry_local_url)
+  for ((i = 0; i < 100; i++)); do
+    code=$(curl -s --noproxy '*' -o /dev/null -m 2 -w '%{http_code}' "$target/health" 2>/dev/null)
+    [ "$code" = 200 ] && break
+    sleep 0.1
+  done
+  if [ "$code" != 200 ]; then
+    err "registry service is not answering on $target (see $REGISTRY_LOG)"
+    log "flare: registry health check failed on $target (HTTP ${code:-none})"
+    flare_cleanup
+    return 1
+  fi
+
+  : >"$FLARE_LOG"
+  chmod 600 "$FLARE_LOG" 2>/dev/null
+  trap flare_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  "$CLOUDFLARED" tunnel --url "$target" --no-autoupdate --protocol http2 >>"$FLARE_LOG" 2>&1 &
+  FLARE_CHILD=$!
+
+  url=""
+  for ((i = 0; i < FLARE_WAIT * 10; i++)); do
+    if ! kill -0 "$FLARE_CHILD" 2>/dev/null; then break; fi
+    url=$(grep -aoE 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' "$FLARE_LOG" 2>/dev/null | head -n1)
+    [ -n "$url" ] && break
+    sleep 0.1
+  done
+
+  if [ -z "$url" ]; then
+    if kill -0 "$FLARE_CHILD" 2>/dev/null; then
+      err "cloudflared did not print a tunnel URL within ${FLARE_WAIT}s (see $FLARE_LOG)"
+      log 'flare: timed out waiting for tunnel URL'
+    else
+      wait "$FLARE_CHILD" 2>/dev/null
+      rc=$?
+      err "cloudflared exited before creating a tunnel (see $FLARE_LOG)"
+      log "flare: cloudflared exited rc=$rc"
+    fi
+    tail -n 5 "$FLARE_LOG" 2>/dev/null | sed 's/^/  /'
+    flare_cleanup
+    return 1
+  fi
+
+  say 36 'OP flare'
+  printf '  registry   %s\n' "$target"
+  printf '  tunnel     %s\n' "$url"
+  echo
+  printf '  worker.js  const UPSTREAM = "%s";\n' "$url"
+  echo
+  dim 'keep this running; start OP in another terminal with ./start'
+  dim "log        $FLARE_LOG"
+  echo
+  log "flare: tunnel $url -> $target"
+
+  while kill -0 "$FLARE_CHILD" 2>/dev/null; do
+    sleep 1
+  done
+  wait "$FLARE_CHILD"; rc=$?
+  err "cloudflared exited unexpectedly (rc=$rc)"
+  tail -n 5 "$FLARE_LOG" 2>/dev/null | sed 's/^/  /'
+  log "flare: cloudflared exited rc=$rc"
+  flare_cleanup
+  return 1
 }
 
 # ---------------------------------------------------------------- egress: exec
@@ -1716,6 +1861,7 @@ OP $OP_VERSION - OpenCode that does not stop when the free tier does.
   ./start status             route, exit IP, paths
   ./start rotate             new exit IP, verified
   ./start proxy              run as a self-hosted proxy node (no chat/TUI)
+  ./start flare              expose the registry listener via Cloudflare Tunnel
   ./start test               offline self-test of the whole loop
 
 options
@@ -1732,6 +1878,7 @@ config: $CONFIG   (an environment variable wins over the file)
   REGISTRY_TOKEN=... REGISTRY_URL=https://op.nahidwin701.workers.dev
   REGISTRY_PORT=8080 REGISTRY_BIND=0.0.0.0   PROXY_TRIES=8
   PROXY_PORT=8888    PROXY_USER=op      PROXY_HEARTBEAT=30    PROXY_TTL=120
+  CLOUDFLARED=cloudflared  FLARE_WAIT=45
   WARP_PORT=40000    TOR_SOCKS=9050     RESUME_MODE=continue   RESUME_MSG=Continue
   PAT_ROTATE=...     PAT_ASK=...        PAT_NOOP=...     ASK_COOLDOWN=600
   ROTATE_GATE_MAX=5  ROTATE_GATE_WINDOW=1800            LOG_MAX_KB=1024
@@ -1749,6 +1896,13 @@ proxy node
   REGISTRY_URL and serves an authenticated HTTP proxy on PROXY_PORT. Used nodes
   are remembered forever in the main OP state, never on nodes or the Worker.
   Override REGISTRY_TOKEN on main and all nodes for a private pool.
+
+flare
+  ./start flare starts the main registry listener and keeps a Cloudflare quick
+  tunnel open to it, printing the public https URL and the exact worker.js
+  UPSTREAM line. Keep it running in one terminal; start OP normally with
+  ./start in another. The quick tunnel URL changes every time flare starts.
+  cloudflared is downloaded to the state dir on first use if missing.
 EOF
 }
 
@@ -1824,7 +1978,7 @@ main() {
   local cmd=run
   case ${1:-} in
     -h|--help) usage; exit 0 ;;
-    status|rotate|test|proxy|help) cmd=$1; shift ;;
+    status|rotate|test|proxy|flare|help) cmd=$1; shift ;;
     -*) ;;
     "") ;;
     *) cmd=$1; shift ;;
@@ -1864,6 +2018,7 @@ main() {
 
   case $cmd in
     proxy)  cmd_proxy; exit $? ;;
+    flare)  cmd_flare; exit $? ;;
     run)
       opencode_install
       registry_service_start || true

@@ -5,7 +5,10 @@
 //
 // Paste this file into the Worker editor and replace UPSTREAM with the public
 // address of the main OP registry listener (REGISTRY_PORT, default 8080).
-// Example: const UPSTREAM = "https://op-main.example.com";
+// On the main OP server run `./start flare`; it starts the registry listener,
+// opens a Cloudflare quick tunnel, and prints the exact UPSTREAM line to paste
+// here. The https://*.trycloudflare.com hostname changes each time flare starts.
+// Example: const UPSTREAM = "https://example-words.trycloudflare.com";
 // or:      const UPSTREAM = "http://203.0.113.10:8080";
 const UPSTREAM = "http://YOUR_MAIN_OP_HOST:8080";
 

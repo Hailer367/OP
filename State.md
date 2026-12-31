@@ -10,10 +10,10 @@ commit.
 |---|---|
 | version | `0.4.4` (`OP_VERSION` at the top of `start`) |
 | repo | https://github.com/Hailer367/OP, branch `main`, public |
-| size | one bash file `start`, ~1870 lines / ~70 KB, plus docs and stateless `worker.js` |
-| runtime | bash 4.3+, `curl`, `opencode`; Python 3 only for registry/node (auto-installed on demand) |
+| size | one bash file `start`, ~2030 lines / ~77 KB, plus docs and stateless `worker.js` |
+| runtime | bash 4.3+, `curl`, `opencode`; Python 3 only for registry/node and `cloudflared` only for `./start flare` (both auto-installed on demand) |
 | platform | Linux only |
-| state | `~/.local/state/op` (`op.log`, `oc.pid`, `limit.flag`, `rotations`, `ask.last`, `auth.json`, `registry/`, `registry.pid`, `registry.log`, `registry_service.py`, `proxy.id`, `proxy.pass`, `proxy.log`, `proxy_server.py`, `proxies.used`, `proxies.bad`) |
+| state | `~/.local/state/op` (`op.log`, `oc.pid`, `limit.flag`, `rotations`, `ask.last`, `auth.json`, `registry/`, `registry.pid`, `registry.log`, `registry_service.py`, `proxy.id`, `proxy.pass`, `proxy.log`, `proxy_server.py`, `proxies.used`, `proxies.bad`, `flare.log`, `bin/cloudflared`) |
 | config | `~/.config/op/config`, patterns in `~/.config/op/patterns.conf` |
 
 Verified end to end in a Linux sandbox with real Cloudflare WARP
@@ -33,7 +33,7 @@ stated in the README. Do not promise otherwise.
 ## Control flow
 
 `main` → `cmd_run` (`./start`), `cmd_status`, `cmd_rotate`, `cmd_proxy`
-(`./start proxy`), `self_test`.
+(`./start proxy`), `cmd_flare` (`./start flare`), `self_test`.
 
 1. **Parse args**, then `load_config` (file), `load_patterns`, `init_state`
    (creates dirs, truncates `op.log` past `LOG_MAX_KB`).
@@ -44,7 +44,10 @@ stated in the README. Do not promise otherwise.
    package is v1), installing Node.js + npm first when needed.
    For `run`, `registry_service_start` starts the main registry listener before
    `cmd_run` (token has a built-in default, so this runs out of the box); an
-   EXIT trap stops it only if this process started it.
+   EXIT trap stops it only if this process started it. `flare` starts the same
+   listener if needed and keeps a `cloudflared` quick tunnel to it open in the
+   foreground; `./start` on another terminal sees the listener already alive and
+   does not stop it on exit.
 2. **`resolve_method`** brings up initial egress in this order for `auto`:
    WARP (install if missing) → TOR (install if missing) → proxy list → otherwise
    plain route. `warp`, `tor`, `proxy`, `exec`, `none` force one method.
@@ -146,12 +149,22 @@ Nodes run `./start proxy`; the main server rotates through them before WARP/Tor.
   server's response. Main validates the token and owns all state.
 - **Main registry listener** (`registry_service_start`): Python HTTP server on
   `REGISTRY_BIND:REGISTRY_PORT` (default `0.0.0.0:8080`), started by `./start`
-  for `run` and only when `REGISTRY_TOKEN` is non-empty. Validates bearer token
-  in constant time, validates node id/IP/port/credential characters, atomically
-  writes `registry/<id>.proxy` mode 600 (dir 700) with fields
-  `id,ip,port,user,pass,seen`. `/unregister` deletes the entry. Entries older
-  than `PROXY_TTL` are ignored by the pool and cleaned on requests. Port 8080
-  (supported by Workers outbound fetch) is the default rather than 8787.
+  for `run` and by `./start flare`, only when `REGISTRY_TOKEN` is non-empty.
+  Validates bearer token in constant time, validates node id/IP/port/credential
+  characters, atomically writes `registry/<id>.proxy` mode 600 (dir 700) with
+  fields `id,ip,port,user,pass,seen`. `/unregister` deletes the entry. Entries
+  older than `PROXY_TTL` are ignored by the pool and cleaned on requests. Port
+  8080 (supported by Workers outbound fetch) is the default rather than 8787.
+- **Flare tunnel** (`cmd_flare`): starts the registry listener if needed, waits
+  for `/health` on the local target, then runs
+  `cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate --protocol http2`
+  in the foreground. Parses the `https://*.trycloudflare.com` hostname from
+  `flare.log` (including subdomains such as `.z1.trycloudflare.com`), prints the
+  bare URL and the exact `const UPSTREAM = ...` line for `worker.js`, and keeps
+  both tunnel and listener alive until Ctrl+C/TERM. Exit cleanup kills the
+  tunnel; it stops the registry listener only if `flare` started it. Missing
+  `cloudflared` is downloaded from the official GitHub release into
+  `$STATE/bin/cloudflared` when `AUTO_INSTALL=1`.
 - **Pool selection** (`hunt_proxy_pool`): reads `registry/*.proxy` freshly on
   every rotation (so nodes added mid-session work), filters TTL, `proxies.used`
   (forever blacklist by node id or exit IP, main state only) and `proxies.bad`
@@ -218,6 +231,7 @@ wins** (`RESUME_MODE=last ./start` works even with a config file). Keys in
 | `PROXY_LIST`, `PROXY_TRY_MAX`, `PROXY_TIMEOUT` | empty, 40, 8 | fallback proxy list backend |
 | `REGISTRY_TOKEN`, `REGISTRY_URL` | built-in `op-pool-...` default, `https://op.nahidwin701.workers.dev` | shared pool token and Worker relay URL; override token on main + all nodes for privacy (default is public in repo) |
 | `REGISTRY_PORT`, `REGISTRY_BIND` | 8080, `0.0.0.0` | main registry listener (must match Worker `UPSTREAM`) |
+| `CLOUDFLARED`, `FLARE_WAIT` | `cloudflared`, 45 | `./start flare` binary (auto-downloaded if missing) and seconds to wait for the quick-tunnel URL |
 | `PROXY_TRIES` | `ROTATE_TRIES` | self-hosted nodes tried per limit |
 | `PROXY_PORT`, `PROXY_BIND`, `PROXY_USER`, `PROXY_PASS` | 8888, `0.0.0.0`, `op`, generated | `./start proxy` listener and Basic auth |
 | `PROXY_ID`, `PROXY_PUBLIC_IP` | generated, detected | node identity and advertised IP overrides |
@@ -301,6 +315,12 @@ servers (not part of `./start test`):
   rotation order `pool -> WARP -> Tor` with overridden backends;
 - `worker.js` imported under Node with mocked `fetch`: health, 404/405/401/400,
   request forwarding to `UPSTREAM`, and 502 on upstream failure.
+- `./start flare` end to end with real `cloudflared` and public quick tunnel:
+  auto-downloads cloudflared, prints the `worker.js` `UPSTREAM` line, public
+  `/health` returns 200, unauthenticated `/register` returns 401, authenticated
+  register/unregister create/remove mode-600 registry entries through the public
+  URL, a second `./start` leaves the flare listener alive, and TERM cleanup
+  stops cloudflared and the registry listener it started.
 
 **Live check of the real route:** `./start status`, then `./start rotate` and
 confirm a genuinely different exit IP.
@@ -330,6 +350,7 @@ confirm a genuinely different exit IP.
 | proxy credentials appeared in status/log output | URL `http://user:pass@host` printed directly | `redact_url` masks userinfo in status/header/log lines |
 | Worker could not reach registry on 8787 | Cloudflare Worker outbound fetch supports 8080/8443-style ports, not arbitrary 8787 | registry defaults to 8080 and `UPSTREAM` includes the port |
 | self-hosted pool entries mixed into main state | none | Worker is stateless; registry dir, used list and bad list are all local to main OP |
+| `./start flare` never found its tunnel URL | regex only matched `*.trycloudflare.com`, but newer quick tunnels use `*.z1.trycloudflare.com` | allow dots in the hostname regex (`[A-Za-z0-9.-]+`) |
 
 ## Known limitations
 
@@ -361,11 +382,14 @@ confirm a genuinely different exit IP.
   the next egress and says so once.
 - Auto-install for `opencode` only applies to the default `OC=opencode`; a
   custom `OC=` binary/path is never installed or replaced.
-- The main registry listener only runs while `./start` is running on the main
-  server; nodes keep retrying registration if it is down. Main needs a public
-  address (or tunnel) reachable from the Cloudflare Worker, and each node needs
-  its proxy port reachable from main. Plain HTTP proxy traffic is not encrypted;
-  use a trusted network/tunnel or firewall rules.
+- The main registry listener only runs while `./start` or `./start flare` is
+  running on the main server; nodes keep retrying registration if it is down.
+  Main needs a public address (or tunnel) reachable from the Cloudflare Worker,
+  and each node needs its proxy port reachable from main. Plain HTTP proxy
+  traffic is not encrypted; use a trusted network/tunnel or firewall rules.
+- Cloudflare quick-tunnel URLs change every time `./start flare` starts, so the
+  Worker `UPSTREAM` must be updated and redeployed each time. Quick tunnels also
+  have no uptime guarantee; use a named Cloudflare Tunnel for a stable hostname.
 - A used proxy is blacklisted forever by node id and exit IP in `proxies.used` on
   the main server. Re-registering the same node does not bring it back; clearing
   the file intentionally resets the pool.

@@ -45,7 +45,8 @@ PROXY_HEARTBEAT=${PROXY_HEARTBEAT:-30}  # proxy-node registration heartbeat seco
 PROXY_TTL=${PROXY_TTL:-120}             # main registry entry lifetime seconds
 PROXY_BAD_TTL=${PROXY_BAD_TTL:-1800}    # skip a failed proxy this long
 REGISTRY_URL=${REGISTRY_URL:-https://op.nahidwin701.workers.dev}
-REGISTRY_TOKEN=${REGISTRY_TOKEN:-op-pool-8515abed2fcc0edd38564516e4719ebd} # shared pool token (override on main + nodes)
+DEFAULT_REGISTRY_TOKEN=op-pool-8515abed2fcc0edd38564516e4719ebd
+REGISTRY_TOKEN=${REGISTRY_TOKEN:-$DEFAULT_REGISTRY_TOKEN} # shared pool token (override on main + nodes)
 REGISTRY_PORT=${REGISTRY_PORT:-8080}    # main registry listen port (Worker forwards here)
 REGISTRY_BIND=${REGISTRY_BIND:-0.0.0.0} # main registry listen address
 WARP_PORT=${WARP_PORT:-40000}           # warp-cli proxy port
@@ -104,7 +105,7 @@ PROXY_LOG=${PROXY_LOG:-$STATE/proxy.log}
 PROXY_SERVICE_PY=${PROXY_SERVICE_PY:-$STATE/proxy_server.py}
 REGISTRY_STARTED_PID=""
 
-RESERVED=" STATE LOG CONFIG OC_PID LIMIT_FLAG ROT_HIST OC_LOG_DIR SELF SELF_DIR METHOD PROXY_URL OC_CMD REGISTRY_STARTED_PID "
+RESERVED=" STATE LOG CONFIG OC_PID LIMIT_FLAG ROT_HIST OC_LOG_DIR SELF SELF_DIR METHOD PROXY_URL OC_CMD REGISTRY_STARTED_PID DEFAULT_REGISTRY_TOKEN "
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -1847,6 +1848,7 @@ main() {
 
   load_config
   load_patterns
+  [ -n "${REGISTRY_TOKEN:-}" ] || REGISTRY_TOKEN=$DEFAULT_REGISTRY_TOKEN
   init_state
 
   if [ "${DRY:-0}" = 1 ]; then

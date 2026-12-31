@@ -249,6 +249,7 @@ confirm a genuinely different exit IP.
 | rotation ended with no TUI, `Continue` apparently sent | resume used `opencode run` against the shared background server; it kept the old route and could be wedged, so OP blocked with the TUI closed | resume is the reopened TUI's `--prompt`; all launches use `--standalone` |
 | rotation burned 8 probes saying "IP is already limited" and stopped | free tier is counted per egress block (IPv6 `/64`, IPv4 `/32`), so rotations within the same block always failed; `hunt` compared full addresses only | `ip_block()` compares blocks, skips tried/burned blocks without a probe, caps fresh blocks and total rotations separately, reports which outcome exhausted |
 | probe rejected for wrong reason | probe ran in `$HOME` (ignoring project model/config) and matched limits with a raw grep | probe runs in `$FOLDER` (fallback `$HOME`) and uses `classify()`, logging the matched snippet |
+| WARP registration failed asking to accept TOS | `warp_detect` probed `--accept-tos` with `warp-cli status` before `warp-svc` was started, so the flag was dropped | detect `--accept-tos` from `warp-cli --help`, which works without the daemon |
 
 ## Known limitations
 

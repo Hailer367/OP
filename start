@@ -289,10 +289,16 @@ warp_cli() {  # root, passwordless sudo, or the user's own daemon socket; never 
 warp_run() { warp_cli "$@" >>"$LOG" 2>&1; }
 
 warp_detect() {
+  local help
+  help=$(warp_cli --help 2>/dev/null)
   WARP_TOS=()
-  if warp_cli --accept-tos status >/dev/null 2>&1; then WARP_TOS=(--accept-tos); fi
+  # Detect from --help so this works before warp-svc is up (a status probe
+  # fails against a stopped daemon and then registration misses --accept-tos).
+  if printf '%s' "$help" | grep -q -- '--accept-tos'; then
+    WARP_TOS=(--accept-tos)
+  fi
   WARP_NEW=0
-  if warp_cli --help 2>/dev/null | grep -qiE '^[[:space:]]*(mode|proxy)[[:space:]]{2,}'; then WARP_NEW=1; fi
+  if printf '%s' "$help" | grep -qiE '^[[:space:]]*(mode|proxy)[[:space:]]{2,}'; then WARP_NEW=1; fi
   log "warp: tos=${WARP_TOS[*]:-none} syntax=$([ "$WARP_NEW" = 1 ] && echo new || echo old)"
 }
 

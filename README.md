@@ -14,12 +14,16 @@ One file, `./start`. bash + curl + opencode. Linux only, no build step.
 ./start
 ```
 
-If Cloudflare WARP is missing, OP installs it (apt or dnf), starts `warp-svc`,
-registers the client, switches it to proxy mode and connects — then opens the chat
-on that route. No flags, no config, no setup step.
+On first run OP installs whatever is missing: Cloudflare WARP (apt or dnf), Tor
+(apt, dnf or yum), and the OpenCode CLI via npm (`npm install -g @opencode/cli`,
+the OpenCode v2 package). It then starts `warp-svc`, registers the client,
+switches it to proxy mode and connects — then opens the chat on that route. No
+flags, no config, no setup step.
 
-That needs root or passwordless sudo. Without it OP says so once and keeps working
-on whatever egress is available. `AUTO_INSTALL=0` turns the install off.
+That needs root or passwordless sudo for system packages and a global npm install.
+If npm is missing too, OP installs Node.js and npm from apt/dnf/yum first. Without
+root OP says so once and keeps working on whatever egress is available.
+`AUTO_INSTALL=0` turns auto-install off.
 
 ## Use
 
@@ -77,10 +81,11 @@ candidate. Free lists are unreliable; WARP is faster and steadier.
 
 ### Tor
 
-Tor needs only the `tor` package:
+Tor needs only the `tor` package, which OP installs automatically when it is
+missing (apt, dnf or yum):
 
 ```bash
-sudo apt-get install -y tor
+sudo apt-get install -y tor   # manual install, if desired
 ```
 
 OP starts its own private Tor instance and uses Tor's HTTP tunnel port directly
@@ -199,7 +204,9 @@ are read, so an old limit line in a shared log cannot trigger a rotation.
 
 ## Requirements
 
-bash 4.3+, curl, opencode on `PATH`. `jq` not needed. Nothing else.
+bash 4.3+ and curl. OpenCode, WARP and Tor are installed automatically on first
+run when missing (needs root or passwordless sudo; OpenCode is installed with npm
+as `@opencode/cli`). `jq` not needed.
 
 ## License
 

@@ -10,7 +10,7 @@ commit.
 |---|---|
 | version | `0.4.4` (`OP_VERSION` at the top of `start`) |
 | repo | https://github.com/Hailer367/OP, branch `main`, public |
-| size | one bash file, ~970 lines / ~40 KB, plus docs |
+| size | one bash file, ~1130 lines / ~46 KB, plus docs |
 | runtime | bash 4.3+, `curl`, `opencode`. No daemon, no build, no package of its own |
 | platform | Linux only |
 | state | `~/.local/state/op` (`op.log`, `oc.pid`, `limit.flag`, `rotations`, `ask.last`, `auth.json`) |
@@ -36,9 +36,13 @@ stated in the README. Do not promise otherwise.
 
 1. **Parse args**, then `load_config` (file), `load_patterns`, `init_state`
    (creates dirs, truncates `op.log` past `LOG_MAX_KB`).
+   Then `opencode_install` runs for `run`/`status`/`rotate`: if OpenCode is
+   missing it installs the npm package `@opencode/cli` (v2; the old
+   `opencode-ai` package is v1), installing Node.js + npm first when needed.
 2. **`resolve_method`** brings up egress in this order for `auto`:
-   WARP (install if missing) → TOR → proxy list → otherwise plain route.
-   `warp`, `tor`, `proxy`, `exec`, `none` force one method.
+   WARP (install if missing) → TOR (install if missing) → proxy list → otherwise
+   plain route. `warp`, `tor`, `proxy`, `exec`, `none` force one method.
+   Tor is installed even when WARP comes up, so fallback is ready at limit time.
    During rotation in `auto`, `hunt` gives WARP its full `ROTATE_TRIES` budget
    and only then falls back to Tor, which gets its own `ROTATE_TRIES` budget.
 3. **Header**: egress, proxy URL, exit IP, log path. Warns if there is no
@@ -159,7 +163,7 @@ wins** (`RESUME_MODE=last ./start` works even with a config file). Keys in
 | key | default | notes |
 |---|---|---|
 | `EGRESS` | `auto` | `auto warp tor proxy exec none` |
-| `AUTO_INSTALL` | `1` | install WARP on first run if missing |
+| `AUTO_INSTALL` | `1` | install missing WARP, Tor and OpenCode (`@opencode/cli` via npm) if possible |
 | `FOLDER` | `$PWD` | chat folder |
 | `OC` | `opencode` | binary or wrapper |
 | `PROXY_LIST`, `PROXY_TRY_MAX`, `PROXY_TIMEOUT` | empty, 40, 8 | proxy backend |
@@ -254,6 +258,7 @@ confirm a genuinely different exit IP.
 | WARP registration failed asking to accept TOS | `warp_detect` probed `--accept-tos` with `warp-cli status` before `warp-svc` was started, so the flag was dropped | detect `--accept-tos` from `warp-cli --help`, which works without the daemon |
 | Tor never came up: privoxy `can't open configuration file ... Permission denied` | Ubuntu's privoxy AppArmor profile only allows files under `/etc/privoxy`; the generated state-dir config was denied | use Tor's own `HTTPTunnelPort` instead of privoxy |
 | `auto` stopped after WARP ran out of rotations | `hunt` only retried the current backend | after WARP's full `ROTATE_TRIES` budget fails, start Tor and give it its own `ROTATE_TRIES` budget |
+| auto-install pulled OpenCode v1 | the older npm package is `opencode-ai` | install `@opencode/cli`, the OpenCode v2 npm package (postinstall picks the native binary) |
 
 ## Known limitations
 
@@ -280,8 +285,11 @@ confirm a genuinely different exit IP.
   miss lines.
 - One supervised session per folder. OP does not notice another `opencode`
   running outside it, and two TUIs on the same session will fight.
-- Requires root or passwordless sudo to install WARP and start `warp-svc`;
-  without it the run continues on the next egress and says so once.
+- Requires root or passwordless sudo to install WARP/Tor, install OpenCode into
+  the system npm prefix, and start `warp-svc`; without it the run continues on
+  the next egress and says so once.
+- Auto-install for `opencode` only applies to the default `OC=opencode`; a
+  custom `OC=` binary/path is never installed or replaced.
 - Desktop-app mode, themes, menus and language files from the original project
   are deliberately not ported.
 
@@ -293,10 +301,9 @@ confirm a genuinely different exit IP.
    matches, with a time budget.
 3. Burn accounting — stop after N IPs the probe rejects (`IP_FIND_MAX`).
 4. Other-window detection — close or warn about an OpenCode started outside OP.
-5. TOR auto-install — symmetry with the WARP install.
-6. Warm proxy pool — prefetch tested proxies so rotation is instant (proxy method
+5. Warm proxy pool — prefetch tested proxies so rotation is instant (proxy method
    only; WARP cannot be pre-registered).
-7. `./start watch` — rotate for any `opencode` process, not just one OP started.
+6. `./start watch` — rotate for any `opencode` process, not just one OP started.
    Riskiest: it touches logs and processes it did not start.
 
 ## Working on it

@@ -28,7 +28,7 @@ SELF_DIR=$(dirname -- "$SELF")
 
 # ---------------------------------------------------------------- defaults
 WARP_TOS=(); WARP_NEW=0
-AUTO_INSTALL=${AUTO_INSTALL:-1}   # 1 = install Cloudflare WARP on first run when it is missing
+AUTO_INSTALL=${AUTO_INSTALL:-1}   # 1 = install missing WARP, Tor, OpenCode when possible
 EGRESS=${EGRESS:-auto}           # auto | warp | tor | proxy | exec | none
 OC=${OC:-opencode}               # path to the opencode binary (a .js path is run with node)
 FOLDER=${FOLDER:-$PWD}           # folder the chat lives in
@@ -232,7 +232,7 @@ port_wait() {
 # The CLI changed syntax: 2023+ has "mode proxy" / "proxy port", older builds have
 # "set-mode" / "set-proxy-port". Both are handled.
 # run something as root without ever prompting for a password
-warp_root() {
+root_run() {
   if [ "$(id -u)" -eq 0 ]; then "$@"
   elif have sudo && sudo -n true 2>/dev/null; then sudo -n "$@"
   else return 1; fi
@@ -241,20 +241,20 @@ warp_root() {
 warp_install_apt() {
   local codename
   codename=$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-stable}")
-  have gpg || warp_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gnupg >>"$LOG" 2>&1
+  have gpg || root_run env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gnupg >>"$LOG" 2>&1
   curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg 2>>"$LOG" \
-    | warp_root gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg >>"$LOG" 2>&1 || return 1
+    | root_run gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg >>"$LOG" 2>&1 || return 1
   printf 'deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ %s main\n' "$codename" \
-    | warp_root tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null || return 1
-  warp_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq >>"$LOG" 2>&1
-  warp_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cloudflare-warp >>"$LOG" 2>&1
+    | root_run tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null || return 1
+  root_run env DEBIAN_FRONTEND=noninteractive apt-get update -qq >>"$LOG" 2>&1
+  root_run env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cloudflare-warp >>"$LOG" 2>&1
   have warp-cli
 }
 
 warp_install_rpm() {
   curl -fsSL https://pkg.cloudflareclient.com/cloudflare-warp-ascii.repo 2>>"$LOG" \
-    | warp_root tee /etc/yum.repos.d/cloudflare-warp.repo >/dev/null || return 1
-  warp_root "$1" install -y cloudflare-warp >>"$LOG" 2>&1
+    | root_run tee /etc/yum.repos.d/cloudflare-warp.repo >/dev/null || return 1
+  root_run "$1" install -y cloudflare-warp >>"$LOG" 2>&1
   have warp-cli
 }
 
@@ -262,7 +262,7 @@ warp_install_rpm() {
 warp_install() {
   have warp-cli && return 0
   if [ "${AUTO_INSTALL:-1}" != 1 ]; then log 'warp missing, auto-install off'; return 1; fi
-  if ! warp_root true; then
+  if ! root_run true; then
     warn 'WARP is not installed; installing it needs root (sudo ./start)'
     log 'warp missing, no root'
     return 1
@@ -305,7 +305,7 @@ warp_detect() {
 warp_svc_direct() {
   pgrep -x warp-svc >/dev/null 2>&1 && return 0
   [ -x /usr/bin/warp-svc ] || return 1
-  warp_root sh -c 'nohup /usr/bin/warp-svc >/var/log/warp-svc.log 2>&1 &' || return 1
+  root_run sh -c 'nohup /usr/bin/warp-svc >/var/log/warp-svc.log 2>&1 &' || return 1
   local i
   for ((i = 0; i < 10; i++)); do pgrep -x warp-svc >/dev/null 2>&1 && return 0; sleep 1; done
   return 1
@@ -314,7 +314,7 @@ warp_svc_direct() {
 warp_svc_up() {
   if have systemctl && systemctl is-active --quiet warp-svc 2>/dev/null; then return 0; fi
   if have systemctl; then
-    warp_root systemctl enable --now warp-svc >>"$LOG" 2>&1
+    root_run systemctl enable --now warp-svc >>"$LOG" 2>&1
     sleep 2
     systemctl is-active --quiet warp-svc 2>/dev/null && return 0
   fi
@@ -380,6 +380,40 @@ warp_rotate() {
 # Use Tor's own HTTPTunnelPort instead of a separate privoxy: it needs no
 # config file outside the state dir (Ubuntu's privoxy AppArmor profile blocks
 # that), and it avoids colliding with a system tor/privoxy on 9050/8118.
+tor_install_apt() {
+  root_run env DEBIAN_FRONTEND=noninteractive apt-get update -qq >>"$LOG" 2>&1
+  root_run env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tor >>"$LOG" 2>&1
+  have tor
+}
+
+tor_install_rpm() {
+  root_run "$1" install -y tor >>"$LOG" 2>&1
+  have tor
+}
+
+# first run convenience: install tor when it is missing and we can be root
+tor_install() {
+  have tor && return 0
+  if [ "${AUTO_INSTALL:-1}" != 1 ]; then log 'tor missing, auto-install off'; return 1; fi
+  if ! root_run true; then
+    warn 'Tor is not installed; installing it needs root (sudo ./start)'
+    log 'tor missing, no root'
+    return 1
+  fi
+  say 36 '  installing Tor (one time)'
+  local got=0
+  if have apt-get; then tor_install_apt && got=1
+  elif have dnf; then tor_install_rpm dnf && got=1
+  elif have yum; then tor_install_rpm yum && got=1
+  fi
+  if [ "$got" = 1 ] && have tor; then ok 'Tor installed'; return 0; fi
+  warn 'could not install Tor automatically'
+  log 'tor install failed'
+  return 1
+}
+
+tor_installed() { have tor; }
+
 tor_pid() {
   local p cmd
   p=$(cat "$STATE/tor.pid" 2>/dev/null)
@@ -486,11 +520,12 @@ resolve_method() {
         warp_detect
         if warp_up; then METHOD=warp; fi
       fi
-      if [ "$METHOD" = none ] && have tor && tor_start; then METHOD=tor; fi
+      tor_installed || tor_install
+      if [ "$METHOD" = none ] && tor_installed && tor_start; then METHOD=tor; fi
       if [ "$METHOD" = none ] && proxy_pick; then METHOD=proxy; fi
       ;;
     warp)  warp_installed || warp_install; warp_detect; if ! warp_up; then log 'warp did not come up'; METHOD=none; PROXY_URL=""; fi ;;
-    tor)   tor_start || { log 'tor did not come up'; METHOD=none; PROXY_URL=""; } ;;
+    tor)   tor_installed || tor_install; tor_start || { log 'tor did not come up'; METHOD=none; PROXY_URL=""; } ;;
     proxy) proxy_pick || { log 'no proxy answered'; METHOD=none; PROXY_URL=""; } ;;
     exec)  exec_up  || { log 'egress command failed'; METHOD=none; PROXY_URL=""; } ;;
     none)  METHOD=none; PROXY_URL="" ;;
@@ -591,8 +626,9 @@ hunt() {
   local first=$METHOD
   hunt_method && return 0
   if [ "$EGRESS" = auto ] && [ "$first" = warp ]; then
-    if ! have tor; then
-      warn 'WARP failed and Tor is unavailable (need tor)'
+    tor_installed || tor_install || true
+    if ! tor_installed; then
+      warn 'WARP failed and Tor is unavailable (install tor or run with sudo)'
       log 'warp exhausted; tor unavailable'
       return 1
     fi
@@ -638,6 +674,62 @@ probe_ip() {
 }
 
 # ---------------------------------------------------------------- opencode
+# OpenCode v2 is the npm package @opencode/cli (the older opencode-ai package
+# is v1). Its postinstall picks the native binary, so scripts must stay enabled.
+opencode_install() {
+  have "$OC" && return 0
+  if [ "$OC" != opencode ]; then
+    log "opencode missing, custom OC=$OC not auto-installed"
+    return 1
+  fi
+  if [ "${AUTO_INSTALL:-1}" != 1 ]; then log 'opencode missing, auto-install off'; return 1; fi
+  say 36 '  installing OpenCode CLI via npm (one time)'
+  if ! have npm; then
+    if ! root_run true; then
+      warn 'OpenCode and npm are missing; install Node.js/npm or run with sudo'
+      log 'opencode missing, npm missing, no root'
+      return 1
+    fi
+    say 36 '  installing Node.js and npm (one time)'
+    if have apt-get; then
+      root_run env DEBIAN_FRONTEND=noninteractive apt-get update -qq >>"$LOG" 2>&1
+      root_run env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs npm >>"$LOG" 2>&1
+    elif have dnf; then
+      root_run dnf install -y nodejs npm >>"$LOG" 2>&1
+    elif have yum; then
+      root_run yum install -y nodejs npm >>"$LOG" 2>&1
+    fi
+    hash -r
+    if ! have npm; then
+      warn 'could not install OpenCode: npm is unavailable / see log'
+      log 'opencode install failed: no npm'
+      return 1
+    fi
+  fi
+  local npm_bin prefix got=0
+  npm_bin=$(command -v npm)
+  prefix=$(npm prefix -g 2>/dev/null)
+  if [ -n "$prefix" ] && [ -w "$prefix/bin" ]; then
+    npm install -g --no-fund --no-audit @opencode/cli >>"$LOG" 2>&1 && got=1
+  elif root_run true; then
+    root_run "$npm_bin" install -g --no-fund --no-audit @opencode/cli >>"$LOG" 2>&1 && got=1
+  else
+    npm install -g --no-fund --no-audit @opencode/cli >>"$LOG" 2>&1 && got=1
+  fi
+  hash -r
+  prefix=$(npm prefix -g 2>/dev/null)
+  if [ -n "$prefix" ]; then
+    case ":$PATH:" in
+      *":$prefix/bin:"*) ;;
+      *) PATH="$prefix/bin:$PATH"; export PATH ;;
+    esac
+  fi
+  if [ "$got" = 1 ] && have opencode; then ok 'OpenCode installed'; return 0; fi
+  warn 'could not install OpenCode automatically (see log)'
+  log 'opencode install failed'
+  return 1
+}
+
 oc_cmd() {
   case $OC in
     *.js|*.mjs|*.cjs) OC_CMD=(node "$OC") ;;
@@ -900,6 +992,7 @@ options
   -h, --help
 
 config: $CONFIG   (an environment variable wins over the file)
+  AUTO_INSTALL=1 installs missing WARP, Tor and OpenCode CLI (npm) when possible
   EGRESS=auto        AUTO_INSTALL=1     OC=opencode      FOLDER=...
   PROXY_LIST=...     ROTATE_TRIES=8     PROBE=1          ASK=0
   WARP_PORT=40000    TOR_SOCKS=9050     RESUME_MODE=continue   RESUME_MSG=Continue
@@ -1024,9 +1117,9 @@ main() {
   fi
 
   case $cmd in
-    run)    cmd_run ;;
-    status) cmd_status ;;
-    rotate) cmd_rotate; exit $? ;;
+    run)    opencode_install; cmd_run ;;
+    status) opencode_install; cmd_status ;;
+    rotate) opencode_install; cmd_rotate; exit $? ;;
     *) err "unknown command: $cmd"; usage; exit 2 ;;
   esac
 }
